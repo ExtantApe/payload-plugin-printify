@@ -35,8 +35,11 @@ export type PrintifyPluginOptions = {
   currency?: string
   /** Printify shipping method for new orders: 1 standard, 2 priority, 3 Printify Express, 4 economy. Default 1. */
   shippingMethod?: number
-  /** Collection slugs (defaults: the official ecommerce plugin's). */
-  collections?: Partial<Record<'products' | 'variants' | 'variantTypes' | 'variantOptions' | 'orders', string>>
+  /**
+   * Collection slugs (defaults: the official ecommerce plugin's). `sends` is the plugin's own hidden
+   * collection that records every order it has started sending (default `printify-sends`).
+   */
+  collections?: Partial<Record<'products' | 'variants' | 'variantTypes' | 'variantOptions' | 'orders' | 'sends', string>>
   /**
    * Multi-tenant setups: which tenant owns the synced products, and the name of
    * the tenant field on store collections. Omit for single-site stores.
@@ -51,11 +54,32 @@ export type PrintifyPluginOptions = {
   beforePrintifyWrite?: (args: { action: 'order' | 'price' | 'visibility'; doc: Record<string, unknown>; req: PayloadRequest }) => void | Promise<void>
   /**
    * Who may do staff actions, such as settling an order whose Printify create had an unclear
-   * outcome (`settleUnknownOrder`). A plain Payload access function, but only a result of exactly
-   * `true` passes: a query, a truthy value or an error is a no. Default: nobody, so set it
-   * (for example `({ req }) => req.user?.roles?.includes('admin') === true`).
+   * outcome (`settleUnknownOrder`). A plain Payload access function, called with `{ req, id, data }`,
+   * but only a result of exactly `true` passes: a query, a truthy value or an error is a no.
+   * Default: nobody, so set it (for example `({ req }) => req.user?.roles?.includes('admin') === true`).
+   * Settling also needs the orders collection's own `update` access for that order (see the README).
    */
   access?: { manage?: Access }
+  /**
+   * Send and settle orders without the database transaction the plugin otherwise requires. Default
+   * false: the plugin sends or settles only inside a MongoDB transaction (a replica set, with
+   * Payload's `transactionOptions` left on), refuses order updates made outside one, and on any other
+   * database sends nothing. Turning this on drops that guarantee: an order saved by anyone while it
+   * is being sent can lose its Printify record, and setting it back to pending, then to processing,
+   * can then create a second Printify order. See the README before turning it on.
+   */
+  allowUnguardedSends?: boolean
+  /** Settling orders whose Printify create had an unclear outcome. */
+  settle?: {
+    /**
+     * Allow the `resend` outcome. Default false: staff find the order in Printify and settle it as
+     * `sent`. When on, a resend first pages through the shop's Printify orders for one carrying the
+     * order id as `external_id`, and records that one instead of creating a second.
+     */
+    resend?: boolean
+    /** How long an order must have been unknown before it can be resent, in minutes. Default 30, at least 10. */
+    resendAfterMinutes?: number
+  }
   /** Public URL of a product page, reported to Printify after publishing. */
   productURL?: (product: { id: string; slug: string }) => string
   /** Endpoint path under /api (default /printify/webhook). */

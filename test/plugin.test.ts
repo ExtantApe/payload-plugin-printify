@@ -8,6 +8,7 @@ import { pushVariantPriceHook } from '../src/prices'
 import { pushVisibilityHook } from '../src/visibility'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from '../src/types'
 import { webhookEndpoint } from '../src/webhook'
+import { fakeTransactions } from './tx'
 
 /** Shaped like GET /v1/shops/{shop_id}/products/{id}.json. */
 const tee = (overrides: Partial<PrintifyProduct> = {}): PrintifyProduct => ({
@@ -115,8 +116,10 @@ describe('config', () => {
     expect(names('products').filter((n) => n === 'title')).toHaveLength(1)
     expect(names('variants')).toContain('printify')
     expect(names('orders')).toContain('fulfillment')
-    expect(bySlug.variants!.hooks?.beforeChange).toHaveLength(1)
-    expect(bySlug.products!.hooks?.beforeChange).toHaveLength(1)
+    // The lock hook, then the push hook.
+    expect(bySlug.variants!.hooks?.beforeChange).toHaveLength(2)
+    expect(bySlug.products!.hooks?.beforeChange).toHaveLength(2)
+    expect(bySlug.orders!.hooks?.beforeChange).toHaveLength(1)
     expect(bySlug.orders!.hooks?.afterChange).toHaveLength(1)
     expect(config.endpoints?.map((e) => `${e.method} ${e.path}`)).toEqual(['post /printify/webhook', 'post /printify/orders/:id/settle'])
     expect(config.custom.printify).toMatchObject({ enabled: true, pushPrices: false, pushVisibility: false, publishHandshake: false, currency: 'USD' })
@@ -124,6 +127,41 @@ describe('config', () => {
 
   it('is off without a token and shop id', () => {
     expect(configure({}).custom.printify.enabled).toBe(false)
+  })
+
+  it('refuses an order update outside a live transaction while it can send inside one', async () => {
+    const lockOf = (options: PrintifyPluginOptions) => configure(options).collections!.find((c) => c.slug === 'orders')!.hooks!.beforeChange![0]!
+    const call = (options: PrintifyPluginOptions, operation: string, req: unknown) =>
+      lockOf(options)({ operation, req, data: {}, originalDoc: { id: 'ord-1', fulfillment: {} }, context: {} } as never)
+    const reqWith = (db: Record<string, unknown>, transactionID?: string) => ({ transactionID, payload: { db } }) as unknown as PayloadRequest
+    const tx = fakeTransactions()
+    const on = { apiToken: 't', shopId: '1' }
+    // Local API with disableTransaction: no transaction on the request.
+    await expect(call(on, 'update', reqWith(tx.db))).rejects.toThrow(/inside a database transaction/)
+    await expect(call(on, 'update', reqWith(tx.db, 'gone'))).rejects.toThrow(/inside a database transaction/)
+    await expect(call(on, 'update', reqWith(tx.db, tx.live()))).resolves.toBeTruthy()
+    // Creates, a host that opted out, a turned-off plugin and a database that can't open one are left alone.
+    await expect(call(on, 'create', reqWith(tx.db))).resolves.toBeTruthy()
+    await expect(call({ ...on, allowUnguardedSends: true }, 'update', reqWith(tx.db))).resolves.toBeTruthy()
+    await expect(call({}, 'update', reqWith(tx.db))).resolves.toBeTruthy()
+    await expect(call(on, 'update', reqWith({ ...tx.db, transactionOptions: undefined }))).resolves.toBeTruthy()
+  })
+
+  it('logs an error at start when it can’t send, and runs the host’s own onInit', async () => {
+    const run = async (options: PrintifyPluginOptions, db: Record<string, unknown>) => {
+      const errors: unknown[] = []
+      let hostInit = 0
+      const config = printifyPlugin(options)({ collections, endpoints: [], onInit: async () => void hostInit++ } as unknown as Config) as Config
+      await config.onInit!({ db, logger: { error: (m: unknown) => void errors.push(m) } } as never)
+      return { errors, hostInit }
+    }
+    const tx = fakeTransactions()
+    const on = { apiToken: 't', shopId: '1' }
+    expect(await run(on, tx.db)).toEqual({ errors: [], hostInit: 1 })
+    const off = await run(on, { ...tx.db, transactionOptions: undefined })
+    expect(off.hostInit).toBe(1)
+    expect(String(off.errors[0])).toMatch(/will NOT be sent/)
+    expect((await run({ ...on, allowUnguardedSends: true }, { ...tx.db, transactionOptions: undefined })).errors).toEqual([])
   })
 })
 

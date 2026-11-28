@@ -1,8 +1,20 @@
-import type { CollectionConfig, Payload, Plugin } from 'payload'
+import { APIError, type CollectionConfig, type Payload, type Plugin } from 'payload'
 
 import { clientOf, PrintifyClient } from './client'
-import { orderFulfillmentField, productContentFields, productPrintifyField, variantPrintifyField } from './fields'
+import {
+  COPIED,
+  FULFILLMENT_FIELDS,
+  orderFulfillmentField,
+  PRODUCT_LINK,
+  productContentFields,
+  productPrintifyField,
+  VARIANT_LINK,
+  variantPrintifyField,
+} from './fields'
+import { canGuard, inTransaction, NO_TRANSACTION_UPDATE } from './guard'
+import { DEFAULT_LEDGER, ledgerCollection } from './ledger'
 import { submitOrderHook } from './orders'
+import { lockGroup } from './own'
 import { productFromPriceHook, pushVariantPriceHook } from './prices'
 import { settleEndpoint } from './settle'
 import { storeScope, syncPrintifyProduct, unpublishPrintifyProduct } from './sync'
@@ -38,6 +50,7 @@ const resolve = (o: PrintifyPluginOptions): ResolvedPrintifyOptions => ({
   publishHandshake: o.publishHandshake ?? false,
   pushPrices: o.pushPrices ?? false,
   pushVisibility: o.pushVisibility ?? false,
+  allowUnguardedSends: o.allowUnguardedSends === true,
   currency: o.currency ?? 'USD',
   shippingMethod: o.shippingMethod ?? 1,
   webhookPath: o.webhookPath ?? '/printify/webhook',
@@ -47,6 +60,7 @@ const resolve = (o: PrintifyPluginOptions): ResolvedPrintifyOptions => ({
     variantTypes: 'variantTypes',
     variantOptions: 'variantOptions',
     orders: 'orders',
+    sends: DEFAULT_LEDGER,
     ...o.collections,
   },
 })
@@ -61,12 +75,29 @@ export const printifyPlugin =
   (options: PrintifyPluginOptions): Plugin =>
   (config) => {
     const opts = resolve(options)
+    const { products, variants, orders } = opts.collections
+    // The lock hooks run after the host's own beforeChange hooks, so what is saved is what they decide.
+    const lockProduct = lockGroup({ collection: products, field: 'printify', names: PRODUCT_LINK })
+    const lockVariant = lockGroup({ collection: variants, field: 'printify', names: VARIANT_LINK })
+    const lockOrder = lockGroup({
+      collection: orders,
+      field: 'fulfillment',
+      names: FULFILLMENT_FIELDS,
+      arrays: ['shipments'],
+      onCreate: (from) => (from?.status === COPIED ? { status: COPIED } : {}),
+      // Where the plugin sends inside transactions, an order update outside one (Local API with
+      // disableTransaction) is refused: it could write an older copy of the order over a send.
+      onUpdate: async (req) => {
+        if (opts.enabled && !opts.allowUnguardedSends && canGuard(req.payload) && !(await inTransaction(req)))
+          throw new APIError(NO_TRANSACTION_UPDATE, 409, null, true)
+      },
+    })
     const extend = (c: CollectionConfig): CollectionConfig => {
       if (c.slug === opts.collections.products)
         return {
           ...c,
           fields: [...productContentFields(c), ...c.fields, productPrintifyField],
-          hooks: { ...c.hooks, beforeChange: [...(c.hooks?.beforeChange ?? []), pushVisibilityHook(opts)] },
+          hooks: { ...c.hooks, beforeChange: [...(c.hooks?.beforeChange ?? []), lockProduct, pushVisibilityHook(opts)] },
         }
       if (c.slug === opts.collections.variants)
         return {
@@ -74,7 +105,7 @@ export const printifyPlugin =
           fields: [...c.fields, variantPrintifyField],
           hooks: {
             ...c.hooks,
-            beforeChange: [...(c.hooks?.beforeChange ?? []), pushVariantPriceHook(opts)],
+            beforeChange: [...(c.hooks?.beforeChange ?? []), lockVariant, pushVariantPriceHook(opts)],
             afterChange: [...(c.hooks?.afterChange ?? []), productFromPriceHook(opts)],
           },
         }
@@ -82,15 +113,26 @@ export const printifyPlugin =
         return {
           ...c,
           fields: [...c.fields, orderFulfillmentField],
-          hooks: { ...c.hooks, afterChange: [...(c.hooks?.afterChange ?? []), submitOrderHook(opts)] },
+          hooks: {
+            ...c.hooks,
+            beforeChange: [...(c.hooks?.beforeChange ?? []), lockOrder],
+            afterChange: [...(c.hooks?.afterChange ?? []), submitOrderHook(opts)],
+          },
         }
       return c
     }
     return {
       ...config,
-      collections: (config.collections ?? []).map(extend),
+      collections: [...(config.collections ?? []).map(extend), ledgerCollection(opts.collections.sends)],
       endpoints: [...(config.endpoints ?? []), webhookEndpoint(opts), settleEndpoint()],
       custom: { ...config.custom, printify: opts },
+      onInit: async (payload) => {
+        await config.onInit?.(payload)
+        if (opts.enabled && !opts.allowUnguardedSends && !canGuard(payload))
+          payload.logger.error(
+            'Printify: paid orders will NOT be sent and settling is refused. Sending needs MongoDB with transactions (a replica set, with transactionOptions left on). See the plugin README, Database transactions.',
+          )
+      },
     }
   }
 

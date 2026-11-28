@@ -2,6 +2,36 @@
 
 Newest first.
 
+## 2026-11-28: security release (Unreleased)
+
+Suite: 162 tests in 6 files, run twice. Printify is always a fake `fetch`. "Real database" means `test/real-db.test.ts`: a real Payload with the official ecommerce and multi-tenant plugins on an in-memory MongoDB replica set.
+
+| Promise | Tests |
+| --- | --- |
+| Settling needs `access.manage` exactly `true` and the orders collection's `update` access for that order; anything else is a 403, before Printify is read or anything is written | `settle.test.ts` "settling: who may"; real database "settleUnknownOrder and its endpoint" and "tenancy" |
+| A store's admins settle only that store's orders, and webhooks change only that store's orders | `settle.test.ts` "settling: which orders"; real database "tenancy" |
+| The Printify fields keep their stored values on every write but the plugin's own, including the Local API, host hooks, version restores and duplicates; the plugin's own writes still land | `own.test.ts`; real database "the fulfillment fields" and "the Printify fields are kept on every write but the plugin's own" |
+| Duplicated orders are `copied` and never sent; duplicated products and variants start unlinked | `orders.test.ts` "orders → Printify"; real database "the Printify fields are kept…" |
+| An order is sent only when every item's variant links its own product's Printify product; otherwise it is `failed` with the fix named | `orders.test.ts` "what an order line is sent as"; real database "the Printify fields are kept…" |
+| Each paid order is created in Printify at most once and records its own Printify id, and paying it again creates nothing | `orders.test.ts` "orders → Printify" and "the send ledger"; real database "the paid-order hook", "one request for several writes" and "the send ledger" |
+| If the send can't be recorded, nothing is sent and the order is `failed` | `orders.test.ts` "the send ledger" |
+| Clients can't read the send ledger, and Payload refuses every write to it | `orders.test.ts` "the send ledger"; real database "the send ledger" |
+| Sending and settling need a live transaction; without one nothing is sent, the order is `failed`, settling answers 500, and startup logs an error | `orders.test.ts`, `settle.test.ts` and `plugin.test.ts` transaction tests; real database "without database transactions" |
+| Order updates outside a transaction are refused while the plugin can send; creates still work | `plugin.test.ts` lock tests; real database "the paid-order hook" |
+| `allowUnguardedSends` sends and settles without a transaction, and still creates no second Printify order | `orders.test.ts`, `settle.test.ts`; real database "with allowUnguardedSends" |
+| `sent` records only a Printify order carrying this order id; `resend` is off by default, waits, and sends at most once | `settle.test.ts` "settling as sent", "settling with a resend" and "settling and the send ledger"; real database settle tests |
+| A `sending` order settles like `unknown` after 10 minutes; a signed webhook settles it at any time | `settle.test.ts` "settling: which orders"; `client-webhook.test.ts` "webhook" |
+| A Printify 409 naming this order records it; any other 409 is `unknown` | `orders.test.ts` "orders → Printify" |
+
+### Gaps skipped
+
+- A live Printify account: the 409 body and the order list's paging come from Printify's public docs and are faked here.
+- GraphQL writes: Payload applies the same field access to GraphQL as to REST, and REST is covered.
+- The Postgres and SQLite adapters aren't installed here. The plugin refuses them, which the unit tests cover.
+- Direct `payload.db` writes to orders or the send ledger skip Payload's hooks, so the plugin can't check them. The README tells hosts not to make them.
+- A database failure between Printify's answer and the ledger update isn't simulated on a real database. The order then waits for staff, which is the safe side.
+- The admin UI in a browser.
+
 ## 2026-11-22: curator alt text (0.2.3)
 
 - Promises: a new image gets the product title as its alt; alt text a curator wrote survives every resync, even when the title changes; an emptied alt is refilled.

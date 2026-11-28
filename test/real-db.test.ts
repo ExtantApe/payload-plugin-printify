@@ -1,12 +1,16 @@
 import { createHmac } from 'node:crypto'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { ecommercePlugin } from '@payloadcms/plugin-ecommerce'
 import { multiTenantPlugin } from '@payloadcms/plugin-multi-tenant'
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
-import { buildConfig, createLocalReq, getPayload, handleEndpoints, type CollectionConfig, type Payload, type PayloadRequest, type Plugin } from 'payload'
+import { buildConfig, createLocalReq, getPayload, handleEndpoints, initTransaction, killTransaction, type Access, type CollectionConfig, type Payload, type PayloadRequest, type Plugin } from 'payload'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
+import { asPlugin } from '../src/own'
 import { printifyPlugin, PrintifySettleError, settleUnknownOrder, syncPrintifyProduct, type PrintifyProduct, type ResolvedPrintifyOptions } from '../src'
 
 // A real Payload with Payload's own ecommerce plugin (and, for tenancy, its multi-tenant plugin) on
@@ -21,28 +25,47 @@ const PASSWORD = 'a-made-up-test-password'
 
 /**
  * A fake Printify. Each order create waits a little (so racing callers overlap) and answers with
- * `create(n)` for the n-th create. `orders` is what Printify holds, for its GET order answers.
+ * `create(n, body)` for the n-th create. `orders` is what Printify holds, for its GET order and order
+ * list answers. `list` replaces the list answer when set.
  */
 function fakePrintify() {
   const state = {
     calls: [] as { method: string; path: string; body?: Doc }[],
-    create: (n: number): Response | Promise<Response> => Response.json({ id: `pf-order-${n}` }),
+    create: (n: number, _body?: Doc): Response | Promise<Response> => Response.json({ id: `pf-order-${n}` }),
     orders: new Map<string, Doc>(),
+    list: null as null | (() => Response),
+    /** Printify's products, for the price and visibility pushes. */
+    products: new Map<string, Doc>(),
   }
   const fetch = (async (url: string, init: RequestInit) => {
     const path = url.replace('https://api.printify.com/v1', '')
     const call = { method: String(init.method), path, body: init.body ? (JSON.parse(String(init.body)) as Doc) : undefined }
     state.calls.push(call)
     if (call.method === 'POST' && path === `/shops/${SHOP}/orders.json`) {
+      const n = creates(state).length
       await new Promise((r) => setTimeout(r, 25))
-      return state.create(creates(state).length)
+      return state.create(n, call.body)
     }
     const order = path.match(/^\/shops\/\d+\/orders\/([^/]+)\.json$/)
     if (call.method === 'GET' && order) {
       const found = state.orders.get(order[1]!)
       return found ? Response.json(found) : Response.json({ error: 'not found' }, { status: 404 })
     }
+    const list = path.match(/^\/shops\/\d+\/orders\.json\?(.*)$/)
+    if (call.method === 'GET' && list) {
+      if (state.list) return state.list()
+      const page = Number(new URLSearchParams(list[1]).get('page') ?? 1)
+      const all = [...state.orders.values()]
+      return Response.json({ data: all.slice((page - 1) * 50, page * 50), last_page: Math.max(1, Math.ceil(all.length / 50)) })
+    }
     if (call.method === 'POST' && path.endsWith('/send_to_production.json')) return Response.json({})
+    const prod = path.match(/^\/shops\/\d+\/products\/([^/]+)\.json$/)
+    if (prod && call.method === 'GET') {
+      const found = state.products.get(prod[1]!)
+      return found ? Response.json(found) : Response.json({ error: 'not found' }, { status: 404 })
+    }
+    if (prod && call.method === 'PUT') return Response.json({})
+    if (call.method === 'POST' && /\/products\/[^/]+\/(publish|unpublish)\.json$/.test(path)) return Response.json({})
     return Response.json({ error: `unexpected ${call.method} ${path}` }, { status: 500 })
   }) as typeof globalThis.fetch
   return { ...state, state, fetch }
@@ -96,9 +119,33 @@ async function boot(
   mongo: MongoMemoryReplSet,
   key: string,
   tenancy: { tenants: Plugin; resolve: () => string | null } | null,
-  { transactions = true } = {},
+  { transactions = true, staffManage = false, catalog = false } = {},
 ): Promise<Store> {
+  // catalog: orders keep versions, and editors may update products and variants (not orders), as a
+  // host with a catalog team might set it up.
+  // staffManage: staff are the store's admins too, as per-site admins are on a multi-tenant host
+  // (the multi-tenant plugin narrows their access to their own stores).
+  const isManager = ({ req }: { req: PayloadRequest }) => {
+    const roles = (req.user as Doc | null)?.roles as string[] | undefined
+    return roles?.includes('admin') === true || (staffManage && roles?.includes('staff') === true)
+  }
+  const manage: Access = ({ req }) => isManager({ req })
   const printify = fakePrintify()
+  const isEditor = ({ req }: { req: PayloadRequest }) => isManager({ req }) || ((req.user as Doc | null)?.roles as string[] | undefined)?.includes('editor') === true
+  const editable = ({ defaultCollection }: { defaultCollection: CollectionConfig }): CollectionConfig => ({
+    ...defaultCollection,
+    access: { ...defaultCollection.access, update: isEditor as never },
+  })
+  const orders = (args: { defaultCollection: CollectionConfig }): CollectionConfig => {
+    const pending = withPending(args)
+    const c = { ...pending, hooks: { ...pending.hooks, beforeChange: [...(pending.hooks?.beforeChange ?? []), slowHostBefore] } }
+    if (!catalog) return c
+    return {
+      ...c,
+      versions: { maxPerDoc: 20 },
+      hooks: { ...c.hooks, beforeChange: [...(c.hooks?.beforeChange ?? []), nestedHostBefore], afterChange: [...(c.hooks?.afterChange ?? []), nestedHostWrite] },
+    }
+  }
   const payload = await getPayload({
     key,
     config: await buildConfig({
@@ -110,23 +157,23 @@ async function boot(
       db: mongooseAdapter({ url: mongo.getUri(key), ensureIndexes: true, ...(transactions ? {} : { transactionOptions: false as const }) }),
       collections: [
         ...(tenancy ? [{ slug: 'tenants', fields: [{ name: 'name', type: 'text' as const }] }] : []),
-        { slug: 'users', auth: true, fields: [{ name: 'roles', type: 'select', hasMany: true, options: ['admin', 'staff', 'customer'] }] },
+        { slug: 'users', auth: true, fields: [{ name: 'roles', type: 'select', hasMany: true, options: ['admin', 'staff', 'editor', 'customer'] }] },
       ],
       admin: { user: 'users' },
       plugins: [
         ecommercePlugin({
-          access: ecommerceAccess as never,
+          access: { ...ecommerceAccess, isAdmin: isManager, adminOnlyFieldAccess: isManager } as never,
           customers: { slug: 'users' },
           inventory: false,
-          products: { variants: true },
-          orders: { ordersCollectionOverride: withPending as never },
+          products: catalog ? { variants: { variantsCollectionOverride: editable as never }, productsCollectionOverride: editable as never } : { variants: true },
+          orders: { ordersCollectionOverride: orders as never },
         }),
         printifyPlugin({
           apiToken: TOKEN,
           shopId: SHOP,
           webhookSecret: SECRET,
           fetch: printify.fetch,
-          access: { manage: ({ req }) => (req.user as Doc | null)?.roles?.includes('admin') === true },
+          access: { manage },
           ...(tenancy ? { tenant: { field: 'tenant', resolve: async () => tenancy.resolve() } } : {}),
         }),
         ...(tenancy ? [tenancy.tenants] : []),
@@ -137,21 +184,62 @@ async function boot(
   for (const [name, roles] of [
     ['admin', ['admin']],
     ['staff', ['staff']],
+    ['editor', ['editor']],
     ['customer', ['customer']],
   ] as const)
     users[name] = await payload.create({ collection: 'users', data: { email: `${name}@example.com`, password: PASSWORD, roles: [...roles] } as never })
   return { key, payload, printify, opts: payload.config.custom.printify as ResolvedPrintifyOptions, users, tokens: new Map() }
 }
 
+/**
+ * A host afterChange hook on orders that, while `nested.target` is set and the plugin is writing an
+ * order, writes `fulfillment` on the target order with the same request (once). It stands for any
+ * host code that runs nested writes from inside the plugin's own write.
+ */
+const nested = { target: null as string | null, ran: 0 }
+const nestedHostWrite = async ({ req, context }: { req: PayloadRequest; context: Doc }) => {
+  if (!nested.target || !context.printify) return
+  const target = nested.target
+  nested.target = null
+  nested.ran++
+  await req.payload.update({ collection: 'orders', id: target, req, data: { fulfillment: { status: 'submitted', externalId: 'pf-nested' } } as never })
+}
+
+/**
+ * A host beforeChange hook on orders that, while `nestedBefore.on` is set and the plugin is writing
+ * an order, updates that same order with the same request first (once).
+ */
+const nestedBefore = { on: false, ran: 0, change: false }
+const nestedHostBefore = async ({ req, context, operation, originalDoc, data }: { req: PayloadRequest; context: Doc; operation: string; originalDoc?: Doc; data: Doc }) => {
+  if (!nestedBefore.on || !context.printify || operation !== 'update' || !originalDoc) return data
+  nestedBefore.on = false
+  nestedBefore.ran++
+  // Or, instead, change the plugin's fulfillment values in its own write.
+  if (nestedBefore.change) return { ...data, fulfillment: { ...data.fulfillment, status: 'changed-by-host' } }
+  await req.payload.update({ collection: 'orders', id: originalDoc.id, req, data: { customerEmail: 'nested@example.com' } as never })
+  return data
+}
+
+/**
+ * A host beforeChange hook on orders that takes `slowHost.ms` over a save setting the customer email
+ * to `slowHost.email`, as a slow host hook or a slow admin save would. The save has read the order
+ * before it waits.
+ */
+const slowHost = { email: null as string | null, ms: 0 }
+const slowHostBefore = async ({ data }: { data: Doc }) => {
+  if (slowHost.email && data.customerEmail === slowHost.email) await new Promise((r) => setTimeout(r, slowHost.ms))
+  return data
+}
+
 /** Through Payload's own REST routing, as the admin's browser or Printify would send it. */
-async function rest(s: Store, path: string, init: { user?: string; body?: string; headers?: Record<string, string> } = {}) {
+async function rest(s: Store, path: string, init: { user?: string; body?: string; headers?: Record<string, string>; method?: string } = {}) {
   const headers = new Headers({ 'content-type': 'application/json', ...init.headers })
   if (init.user) {
     if (!s.tokens.has(init.user))
       s.tokens.set(init.user, (await s.payload.login({ collection: 'users', data: { email: `${init.user}@example.com`, password: PASSWORD } })).token!)
     headers.set('Authorization', `JWT ${s.tokens.get(init.user)}`)
   }
-  const request = new Request(`https://shop.example.com/api${path}`, { method: 'POST', headers, body: init.body })
+  const request = new Request(`https://shop.example.com/api${path}`, { method: init.method ?? 'POST', headers, body: init.body })
   const res = await handleEndpoints({ config: Promise.resolve(s.payload.config), payloadInstanceCacheKey: s.key, request } as never)
   const text = await res.text()
   return { status: res.status, body: (text ? JSON.parse(text) : {}) as Doc }
@@ -182,8 +270,9 @@ async function order(s: Store, item: { product: string; variant: string }, data:
     collection: 'orders',
     // Test set-up. With the multi-tenant plugin, a create's first commands in a transaction are two
     // relationship checks at once, and MongoDB sometimes refuses the second under load (a Payload
-    // and driver quirk, not this plugin's). Paying the order, an update, keeps its transaction.
-    disableTransaction: true,
+    // and driver quirk, not this plugin's). Paying the order, an update, keeps its transaction, and so
+    // does a create that pays it, as Payload's own checkout creates paid orders in one.
+    disableTransaction: data.status !== 'processing',
     data: {
       status: 'pending',
       customerEmail: `buyer${address}@example.com`,
@@ -205,6 +294,23 @@ async function unknownOrder(s: Store, item: { product: string; variant: string }
   expect(doc.fulfillment.status).toBe('unknown')
   return doc
 }
+/** Moves an unknown order's clock back, as if it had been unknown for `minutes`. Written directly: no one else can. */
+async function aged(s: Store, id: unknown, minutes = 60) {
+  const doc = await get(s, id)
+  const then = new Date(Date.now() - minutes * 60_000).toISOString()
+  await s.payload.db.updateOne({ collection: 'orders', where: { id: { equals: id } }, data: { fulfillment: { ...doc.fulfillment, unknownAt: then, sendingAt: then } } })
+}
+/** Runs `fn` with the store's settle options changed, then puts them back. */
+async function withSettle<T>(s: Store, settle: ResolvedPrintifyOptions['settle'], fn: () => Promise<T>): Promise<T> {
+  const saved = s.opts.settle
+  s.opts.settle = settle
+  try {
+    return await fn()
+  } finally {
+    s.opts.settle = saved
+  }
+}
+const RESEND = { resend: true }
 
 describe('image alt text, on a real database', () => {
   const withImage = (title: string): PrintifyProduct => ({
@@ -228,18 +334,25 @@ describe('image alt text, on a real database', () => {
 })
 
 let mongo: MongoMemoryReplSet
+let dbPath: string
 let one: Store
 let item: { product: string; variant: string }
 
 beforeAll(async () => {
-  mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } })
+  // Bound to 127.0.0.1 on a free port, with no unix socket, in its own folder (removed in afterAll).
+  dbPath = mkdtempSync(join(tmpdir(), 'printify-real-db-'))
+  mongo = await MongoMemoryReplSet.create({
+    replSet: { count: 1, storageEngine: 'wiredTiger', ip: '127.0.0.1', args: ['--nounixsocket'] },
+    instanceOpts: [{ dbPath }],
+  })
   one = await boot(mongo, 'printify-single', null)
   item = await stocked(one, null, product('pf-prod-1', 1001, 'Test Mug'))
 }, 120_000)
 
 afterAll(async () => {
-  for (const s of [one, many, bare].filter(Boolean)) await s.payload.destroy()
-  await mongo?.stop()
+  for (const s of [one, many, bare, cat].filter(Boolean)) await s.payload.destroy()
+  await mongo?.stop({ doCleanup: true, force: true })
+  if (dbPath && existsSync(dbPath)) rmSync(dbPath, { recursive: true, force: true })
 })
 
 describe('the paid-order hook, on a real database', () => {
@@ -276,6 +389,60 @@ describe('the paid-order hook, on a real database', () => {
     const before = creates(one.printify).length
     const o = await order(one, item, { status: 'processing' })
     await Promise.allSettled([pay(one, o.id), pay(one, o.id), one.payload.update({ collection: 'orders', id: o.id, data: { customerEmail: 'again@example.com' } as never })])
+    expect(creates(one.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
+  })
+
+  it('keeps the Printify record when a save that read the order before a send lands after it', async () => {
+    for (let round = 0; round < 3; round++) {
+      const o = await order(one, item)
+      const before = creates(one.printify).length
+      slowHost.email = `slow${round}@example.com`
+      slowHost.ms = 300
+      try {
+        const slow = rest(one, `/orders/${o.id}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ customerEmail: slowHost.email }) })
+        await new Promise((r) => setTimeout(r, 50))
+        await pay(one, o.id)
+        const answer = await slow
+        // The older save is refused inside its transaction instead of writing its copy back.
+        expect(answer.status).toBeGreaterThanOrEqual(400)
+      } finally {
+        slowHost.email = null
+      }
+      const doc = await get(one, o.id)
+      expect(doc.fulfillment).toMatchObject({ externalId: `pf-order-${before + 1}`, status: 'on-hold' })
+      // Setting it back to pending, then to processing, sends nothing more.
+      await one.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+      await pay(one, o.id)
+      expect(creates(one.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
+      expect((await get(one, o.id)).fulfillment.externalId).toBe(`pf-order-${before + 1}`)
+    }
+  })
+
+  it('refuses an order update made outside a transaction, and the record stands', async () => {
+    const o = await order(one, item)
+    await pay(one, o.id)
+    const sent = (await get(one, o.id)).fulfillment
+    expect(sent.externalId).toBeTruthy()
+    for (const data of [{ customerEmail: 'outside@example.com' }, { status: 'pending' }])
+      await expect(one.payload.update({ collection: 'orders', id: o.id, data: data as never, disableTransaction: true })).rejects.toThrow(/inside a database transaction/)
+    const doc = await get(one, o.id)
+    expect(doc.customerEmail).not.toBe('outside@example.com')
+    expect(doc.status).toBe('processing')
+    expect(doc.fulfillment).toMatchObject({ externalId: sent.externalId, status: sent.status })
+  })
+
+  it('sends nothing and marks the order failed when it is created paid outside a transaction', async () => {
+    const before = creates(one.printify).length
+    const o = (await one.payload.create({
+      collection: 'orders',
+      disableTransaction: true,
+      data: { status: 'processing', customerEmail: 'outside@example.com', items: [{ product: item.product, variant: item.variant, quantity: 1 }] } as never,
+    })) as Doc
+    expect(creates(one.printify).length).toBe(before)
+    expect((await get(one, o.id)).fulfillment).toMatchObject({ provider: 'printify', status: 'failed' })
+    // Setting it back to pending, then to processing, through Payload sends it, once.
+    await one.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+    await pay(one, o.id)
     expect(creates(one.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
   })
 
@@ -346,16 +513,123 @@ describe('one request for several writes (bottle 186)', () => {
   })
 })
 
+describe('the send ledger, on a real database', () => {
+  const ledgerOf = (s: Store, id: unknown) => s.payload.db.findOne({ collection: 'printify-sends' as never, where: { id: { equals: String(id) } } }) as Promise<Doc | null>
+  /** Printify answers each create with an id made from its external_id, so every order's id is its own. */
+  const byExternalId = (_n: number, body?: Doc) => Response.json({ id: `pf-for-${String(body?.external_id)}` })
+
+  it('records each send, and the Local API can neither write nor read the ledger', async () => {
+    const o = await order(one, item)
+    await pay(one, o.id)
+    const sent = (await get(one, o.id)).fulfillment
+    expect(await ledgerOf(one, o.id)).toMatchObject({ status: 'sent', externalId: sent.externalId, attempt: 1 })
+    const id = String(o.id)
+    await expect(one.payload.create({ collection: 'printify-sends' as never, data: { id: 'made-up' } as never })).rejects.toThrow(/only by the Printify plugin/)
+    await expect(one.payload.update({ collection: 'printify-sends' as never, id, data: { status: 'failed' } as never })).rejects.toThrow(/only by the Printify plugin/)
+    await expect(one.payload.delete({ collection: 'printify-sends' as never, id })).rejects.toThrow(/only by the Printify plugin/)
+    const req = await reqAs(one, 'admin')
+    await expect(one.payload.find({ collection: 'printify-sends' as never, overrideAccess: false, req })).rejects.toThrow()
+    expect(await ledgerOf(one, o.id)).toMatchObject({ status: 'sent', externalId: sent.externalId })
+  })
+
+  it('sends once when the host rolls back the transaction that paid the order, and records the order again on the next pay', async () => {
+    for (let round = 0; round < 3; round++) {
+      const o = await order(one, item)
+      const before = creates(one.printify).length
+      const req = await createLocalReq({}, one.payload)
+      await initTransaction(req)
+      await one.payload.update({ collection: 'orders', id: o.id, data: { status: 'processing' } as never, req })
+      await killTransaction(req)
+      expect(creates(one.printify).length).toBe(before + 1)
+      const rolledBack = await get(one, o.id)
+      expect(rolledBack.status).toBe('pending')
+      expect(rolledBack.fulfillment?.externalId ?? null).toBeNull()
+      // Paying it again records the Printify order already made, without a second create.
+      await pay(one, o.id)
+      expect(creates(one.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
+      expect((await get(one, o.id)).fulfillment).toMatchObject({ externalId: `pf-order-${before + 1}`, error: null })
+      expect(await ledgerOf(one, o.id)).toMatchObject({ status: 'sent', externalId: `pf-order-${before + 1}` })
+    }
+  })
+
+  it('sends once when the transaction is rolled back while the create is out', async () => {
+    const o = await order(one, item)
+    const before = creates(one.printify).length
+    const req = await createLocalReq({}, one.payload)
+    await initTransaction(req)
+    one.printify.state.create = async (n) => {
+      await killTransaction(req)
+      return Response.json({ id: `pf-order-${n}` })
+    }
+    try {
+      await one.payload.update({ collection: 'orders', id: o.id, data: { status: 'processing' } as never, req }).catch(() => undefined)
+    } finally {
+      one.printify.state.create = (n) => Response.json({ id: `pf-order-${n}` })
+    }
+    await pay(one, o.id).catch(() => undefined)
+    await pay(one, o.id)
+    expect(creates(one.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
+    expect((await get(one, o.id)).fulfillment.externalId).toBe(`pf-order-${before + 1}`)
+  })
+
+  it('records each order’s own Printify id when one request without a transaction pays several at once', async () => {
+    one.printify.state.create = byExternalId
+    try {
+      for (let round = 0; round < 3; round++) {
+        const orders = [await order(one, item), await order(one, item), await order(one, item)]
+        const before = creates(one.printify).length
+        const req = await createLocalReq({}, one.payload)
+        await Promise.allSettled(orders.map((o) => one.payload.update({ collection: 'orders', id: o.id, data: { status: 'processing' } as never, req })))
+        const made = creates(one.printify).slice(before).map((c) => String(c.body!.external_id))
+        // Each order is created in Printify at most once.
+        expect(new Set(made).size).toBe(made.length)
+        // Then each order, paid again where needed, holds its own id and no other.
+        for (const o of orders) {
+          if ((await get(one, o.id)).status !== 'processing') await pay(one, o.id)
+          expect((await get(one, o.id)).fulfillment.externalId).toBe(`pf-for-${o.id}`)
+          expect(await ledgerOf(one, o.id)).toMatchObject({ externalId: `pf-for-${o.id}` })
+        }
+        const total = creates(one.printify).length
+        for (const o of orders) {
+          await one.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+          await pay(one, o.id)
+        }
+        expect(creates(one.printify).length).toBe(total)
+        expect(creates(one.printify).slice(before).map((c) => String(c.body!.external_id)).sort()).toEqual(orders.map((o) => String(o.id)).sort())
+      }
+    } finally {
+      one.printify.state.create = (n) => Response.json({ id: `pf-order-${n}` })
+    }
+  })
+
+  it('records the order’s Printify id in the ledger when staff settle it as sent, and a later pay keeps it', async () => {
+    const o = await unknownOrder(one, item)
+    expect(await ledgerOf(one, o.id)).toMatchObject({ status: 'unknown' })
+    one.printify.state.orders.set('pf-settled-1', { id: 'pf-settled-1', external_id: String(o.id), status: 'in-production' })
+    const answer = await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId: 'pf-settled-1' })
+    expect(answer.status).toBe(200)
+    expect(await ledgerOf(one, o.id)).toMatchObject({ status: 'sent', externalId: 'pf-settled-1' })
+    const before = creates(one.printify).length
+    await one.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+    await pay(one, o.id)
+    expect(creates(one.printify).length).toBe(before)
+    expect((await get(one, o.id)).fulfillment.externalId).toBe('pf-settled-1')
+  })
+})
+
 describe('settleUnknownOrder and its endpoint, on a real database', () => {
   it('lets exactly one of two resends at once win, and sends once (the atomic claim on MongoDB)', async () => {
     for (let round = 0; round < 3; round++) {
       const o = await unknownOrder(one, item)
+      await aged(one, o.id)
       const before = creates(one.printify).length
       const admin = await reqAs(one, 'admin')
-      const results = await Promise.allSettled([
-        settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: admin }),
-        settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: admin }),
-      ])
+      const results = await withSettle(one, RESEND, () =>
+        Promise.allSettled([
+          settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: admin }),
+          settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: admin }),
+        ]),
+      )
       expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
       const lost = results.find((r) => r.status === 'rejected') as PromiseRejectedResult
       expect(lost.reason).toBeInstanceOf(PrintifySettleError)
@@ -367,47 +641,132 @@ describe('settleUnknownOrder and its endpoint, on a real database', () => {
 
   it('lets exactly one of two resends over the endpoint win', async () => {
     const o = await unknownOrder(one, item)
+    await aged(one, o.id)
     const before = creates(one.printify).length
     await settleOver(one, 'warm-up', 'admin', { outcome: 'maybe' }) // signs in first: two sign-ins at once race on the session list
-    const answers = await Promise.all([settleOver(one, o.id, 'admin', { outcome: 'resend' }), settleOver(one, o.id, 'admin', { outcome: 'resend' })])
+    const answers = await withSettle(one, RESEND, () => Promise.all([settleOver(one, o.id, 'admin', { outcome: 'resend' }), settleOver(one, o.id, 'admin', { outcome: 'resend' })]))
     expect(answers.map((a) => a.status).sort()).toEqual([200, 409])
     expect(creates(one.printify).length).toBe(before + 1)
   })
 
-  it('lets only one of a resend and a "sent" at once win', async () => {
+  it('lets only one of a resend and a "sent" at once win, and sends nothing when Printify has the order', async () => {
     const o = await unknownOrder(one, item)
+    await aged(one, o.id)
+    one.printify.state.orders.set('pf-found-1', { id: 'pf-found-1', status: 'on-hold', external_id: String(o.id) })
     const before = creates(one.printify).length
     const admin = await reqAs(one, 'admin')
-    const results = await Promise.allSettled([
-      settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: admin }),
-      settleUnknownOrder(one.payload, { order: o.id, outcome: 'sent', printifyId: 'pf-found-1', req: admin }),
-    ])
+    const results = await withSettle(one, RESEND, () =>
+      Promise.allSettled([
+        settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: admin }),
+        settleUnknownOrder(one.payload, { order: o.id, outcome: 'sent', printifyId: 'pf-found-1', req: admin }),
+      ]),
+    )
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
-    const doc = await get(one, o.id)
-    const sent = creates(one.printify).length - before
-    if (doc.fulfillment.externalId === 'pf-found-1') expect([sent, doc.fulfillment.status]).toEqual([0, 'submitted'])
-    else expect([sent, doc.fulfillment.status]).toEqual([1, 'on-hold'])
+    expect(creates(one.printify).length).toBe(before)
+    expect((await get(one, o.id)).fulfillment).toMatchObject({ externalId: 'pf-found-1', status: 'on-hold', error: null })
   })
 
-  it('records the Printify id for "sent", without calling Printify, and only once', async () => {
+  it('records "sent" only after Printify confirms the order carries this order id, and only once', async () => {
     const o = await unknownOrder(one, item)
+    one.printify.state.orders.set('pf-found-2', { id: 'pf-found-2', status: 'in-production', external_id: String(o.id) })
     const calls = one.printify.calls.length
     const res = await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId: ' pf-found-2 ' })
     expect(res.status).toBe(200)
-    expect(res.body.fulfillment).toMatchObject({ externalId: 'pf-found-2', status: 'submitted', error: null })
-    expect((await get(one, o.id)).fulfillment).toMatchObject({ provider: 'printify', externalId: 'pf-found-2', status: 'submitted', error: null })
-    expect(one.printify.calls.length).toBe(calls)
-    expect((await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId: 'pf-found-3' })).status).toBe(409)
-    expect((await settleOver(one, o.id, 'admin', { outcome: 'resend' })).status).toBe(409)
+    expect(res.body.fulfillment).toMatchObject({ externalId: 'pf-found-2', status: 'in-production', error: null })
+    expect((await get(one, o.id)).fulfillment).toMatchObject({ provider: 'printify', externalId: 'pf-found-2', status: 'in-production', error: null })
+    expect(one.printify.calls.slice(calls).map((c) => `${c.method} ${c.path}`)).toEqual([`GET /shops/${SHOP}/orders/pf-found-2.json`])
+    expect(creates(one.printify).length).toBe(creates({ calls: one.printify.calls.slice(0, calls) }).length)
+    expect((await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId: 'pf-found-2' })).status).toBe(409)
+    expect((await withSettle(one, RESEND, () => settleOver(one, o.id, 'admin', { outcome: 'resend' }))).status).toBe(409)
     expect((await get(one, o.id)).fulfillment.externalId).toBe('pf-found-2')
+  })
+
+  it('refuses "sent" for an id Printify does not have, that carries another order, that another order holds, or when Printify is unreachable', async () => {
+    const o = await unknownOrder(one, item)
+    const other = await order(one, item)
+    await pay(one, other.id)
+    const held = (await get(one, other.id)).fulfillment.externalId as string
+    one.printify.state.orders.set('pf-elsewhere', { id: 'pf-elsewhere', status: 'on-hold', external_id: String(other.id) })
+    one.printify.state.orders.set(held, { id: held, status: 'on-hold', external_id: String(o.id) })
+    one.printify.state.orders.set('pf-mismatch', { id: 'pf-other-id', status: 'on-hold', external_id: String(o.id) })
+    one.printify.state.orders.set('pf-shop-ref', { id: 'pf-shop-ref', status: 'on-hold', metadata: { shop_order_id: String(other.id) } })
+    const tries: [string, number][] = [
+      ['pf-not-there', 409],
+      ['pf-elsewhere', 409],
+      ['pf-shop-ref', 409],
+      [held, 409],
+      ['pf-mismatch', 502],
+      ['../orders', 400],
+    ]
+    for (const [printifyId, status] of tries) expect((await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId })).status, printifyId).toBe(status)
+    const fetch = one.opts.fetch
+    one.opts.fetch = (async () => {
+      throw new TypeError('fetch failed')
+    }) as typeof globalThis.fetch
+    try {
+      one.printify.state.orders.set('pf-real', { id: 'pf-real', status: 'on-hold', external_id: String(o.id) })
+      expect((await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId: 'pf-real' })).status).toBe(502)
+    } finally {
+      one.opts.fetch = fetch
+    }
+    const doc = await get(one, o.id)
+    expect(doc.fulfillment.status).toBe('unknown')
+    expect(doc.fulfillment.externalId ?? null).toBeNull()
+  })
+
+  it('refuses a resend unless the host turned it on, and until the order has been unknown long enough', async () => {
+    const o = await unknownOrder(one, item)
+    const before = creates(one.printify).length
+    expect((await settleOver(one, o.id, 'admin', { outcome: 'resend' })).status).toBe(409)
+    const early = await withSettle(one, RESEND, () => settleOver(one, o.id, 'admin', { outcome: 'resend' }))
+    expect(early.status).toBe(409)
+    expect(early.body.error).toMatch(/again in \d+ minutes/)
+    // A host can't shorten the wait below the floor.
+    await aged(one, o.id, 5)
+    expect((await withSettle(one, { resend: true, resendAfterMinutes: 0 }, () => settleOver(one, o.id, 'admin', { outcome: 'resend' }))).status).toBe(409)
+    expect(creates(one.printify).length).toBe(before)
+    await aged(one, o.id, 11)
+    expect((await withSettle(one, { resend: true, resendAfterMinutes: 0 }, () => settleOver(one, o.id, 'admin', { outcome: 'resend' }))).status).toBe(200)
+    expect(creates(one.printify).length).toBe(before + 1)
+  })
+
+  it('records the order Printify already has, carrying this order id, instead of resending it', async () => {
+    const o = await unknownOrder(one, item)
+    await aged(one, o.id)
+    one.printify.state.orders.set('pf-arrived', { id: 'pf-arrived', status: 'on-hold', metadata: { shop_order_id: String(o.id) } })
+    const before = creates(one.printify).length
+    const res = await withSettle(one, RESEND, () => settleOver(one, o.id, 'admin', { outcome: 'resend' }))
+    expect(res.status).toBe(200)
+    expect(res.body.foundInPrintify).toBe(true)
+    expect(creates(one.printify).length).toBe(before)
+    expect((await get(one, o.id)).fulfillment).toMatchObject({ externalId: 'pf-arrived', status: 'on-hold', error: null })
+  })
+
+  it('sends nothing on a resend when Printify’s order list cannot be read, and keeps the order unknown', async () => {
+    const o = await unknownOrder(one, item)
+    await aged(one, o.id)
+    const before = creates(one.printify).length
+    one.printify.state.list = () => Response.json({ error: 'Not allowed' }, { status: 403 })
+    try {
+      expect((await withSettle(one, RESEND, () => settleOver(one, o.id, 'admin', { outcome: 'resend' }))).status).toBe(502)
+      one.printify.state.list = () => Response.json({ unexpected: true })
+      expect((await withSettle(one, RESEND, () => settleOver(one, o.id, 'admin', { outcome: 'resend' }))).status).toBe(502)
+    } finally {
+      one.printify.state.list = null
+    }
+    expect(creates(one.printify).length).toBe(before)
+    expect((await get(one, o.id)).fulfillment.status).toBe('unknown')
   })
 
   it('refuses anyone but staff with access, before touching the order', async () => {
     const o = await unknownOrder(one, item)
+    await aged(one, o.id)
     const calls = one.printify.calls.length
-    for (const user of [undefined, 'customer', 'staff'])
-      expect((await settleOver(one, o.id, user, { outcome: 'resend' })).status, String(user)).toBe(403)
-    await expect(settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: await reqAs(one, 'staff') })).rejects.toMatchObject({ status: 403 })
+    await withSettle(one, RESEND, async () => {
+      for (const user of [undefined, 'customer', 'staff'])
+        expect((await settleOver(one, o.id, user, { outcome: 'resend' })).status, String(user)).toBe(403)
+      await expect(settleUnknownOrder(one.payload, { order: o.id, outcome: 'resend', req: await reqAs(one, 'staff') })).rejects.toMatchObject({ status: 403 })
+    })
     expect(one.printify.calls.length).toBe(calls)
     expect((await get(one, o.id)).fulfillment.status).toBe('unknown')
   })
@@ -423,21 +782,351 @@ describe('settleUnknownOrder and its endpoint, on a real database', () => {
     const unpaid = await order(one, item)
     const canceled = await unknownOrder(one, item)
     await one.payload.update({ collection: 'orders', id: canceled.id, data: { status: 'cancelled' } as never })
+    await aged(one, canceled.id)
     const afterSetup = one.printify.calls.length
-    for (const o of [sent, failed, unpaid]) {
-      expect((await settleOver(one, o.id, 'admin', { outcome: 'resend' })).status).toBe(409)
-      expect((await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId: 'pf-x' })).status).toBe(409)
-    }
-    expect((await settleOver(one, canceled.id, 'admin', { outcome: 'resend' })).status).toBe(409)
+    await withSettle(one, RESEND, async () => {
+      for (const o of [sent, failed, unpaid]) {
+        expect((await settleOver(one, o.id, 'admin', { outcome: 'resend' })).status).toBe(409)
+        expect((await settleOver(one, o.id, 'admin', { outcome: 'sent', printifyId: 'pf-x' })).status).toBe(409)
+      }
+      expect((await settleOver(one, canceled.id, 'admin', { outcome: 'resend' })).status).toBe(409)
+      expect((await settleOver(one, '000000000000000000000000', 'admin', { outcome: 'resend' })).status).toBe(404)
+    })
     expect((await get(one, canceled.id)).fulfillment.status).toBe('unknown')
-    expect((await settleOver(one, '000000000000000000000000', 'admin', { outcome: 'resend' })).status).toBe(409)
     expect((await settleOver(one, canceled.id, 'admin', { outcome: 'sent' })).status).toBe(400)
     expect((await settleOver(one, canceled.id, 'admin', { outcome: 'maybe' })).status).toBe(400)
     expect((await rest(one, `/printify/orders/${canceled.id}/settle`, { user: 'admin', body: 'not json' })).status).toBe(400)
-    expect(one.printify.calls.length).toBe(afterSetup)
+    expect(creates(one.printify).length).toBe(creates({ calls: one.printify.calls.slice(0, afterSetup) }).length)
     expect(afterSetup).toBeGreaterThan(calls)
     expect((await get(one, sent.id)).fulfillment.status).toBe('on-hold')
     expect((await get(one, failed.id)).fulfillment.status).toBe('failed')
+  })
+})
+
+describe('the fulfillment fields, on a real database', () => {
+  it('ignores fulfillment values sent through the REST API or the Local API without overrideAccess, even from an admin', async () => {
+    const o = await unknownOrder(one, item)
+    const before = (await get(one, o.id)).fulfillment
+    const patch = async (fulfillment: unknown) =>
+      rest(one, `/orders/${o.id}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ fulfillment, customerEmail: 'patched@example.com' }) })
+    for (const value of [null, {}, { status: null, externalId: null }, { status: 'submitted', externalId: 'pf-typed-in' }, { status: 'failed' }]) {
+      const res = await patch(value)
+      expect(res.status, JSON.stringify(value)).toBe(200)
+      const now = (await get(one, o.id)).fulfillment
+      expect([now.status, now.externalId ?? null, now.error], JSON.stringify(value)).toEqual([before.status, before.externalId ?? null, before.error])
+    }
+    expect((await get(one, o.id)).customerEmail).toBe('patched@example.com')
+    const admin = { ...one.users.admin, collection: 'users' }
+    for (const value of [null, { status: 'submitted', externalId: 'pf-typed-in' }])
+      await one.payload.update({ collection: 'orders', id: o.id, overrideAccess: false, user: admin as never, data: { fulfillment: value } as never })
+    const after = (await get(one, o.id)).fulfillment
+    expect([after.status, after.externalId ?? null]).toEqual(['unknown', null])
+    // An order created with fulfillment values starts without them, so it is sent once it's paid.
+    const created = (await one.payload.create({
+      collection: 'orders',
+      overrideAccess: false,
+      user: admin as never,
+      disableTransaction: true,
+      data: {
+        status: 'pending',
+        customerEmail: 'made-up@example.com',
+        shippingAddress: { firstName: 'Sam', lastName: 'Sample', addressLine1: '1 Test Way', city: 'Testville', state: 'AZ', postalCode: '85000', country: 'US' },
+        items: [{ product: item.product, variant: item.variant, quantity: 1 }],
+        fulfillment: { provider: 'printify', status: 'submitted', externalId: 'pf-typed-in' },
+      } as never,
+    })) as Doc
+    expect(created.fulfillment?.externalId ?? null).toBeNull()
+    const sentBefore = creates(one.printify).length
+    await pay(one, created.id)
+    expect(creates(one.printify).length).toBe(sentBefore + 1)
+  })
+})
+
+// A host whose orders keep versions and whose editors manage the catalog.
+let cat: Store
+let catItem: { product: string; variant: string }
+const fulfillmentOf = async (s: Store, id: unknown) => (await get(s, id)).fulfillment ?? {}
+const versionsOf = async (s: Store, collection: 'orders' | 'products', id: unknown) =>
+  (await s.payload.findVersions({ collection, where: { parent: { equals: id } }, sort: 'createdAt', depth: 0, limit: 50 })).docs as Doc[]
+const productDoc = (s: Store, id: unknown) => s.payload.findByID({ collection: 'products', id: id as string, depth: 0, draft: true }) as Promise<Doc>
+const variantDoc = (s: Store, id: unknown) => s.payload.findByID({ collection: 'variants', id: id as string, depth: 0, draft: true }) as Promise<Doc>
+
+describe('the Printify fields are kept on every write but the plugin’s own, on a real database', () => {
+  beforeAll(async () => {
+    cat = await boot(mongo, 'printify-catalog', null, { catalog: true })
+    catItem = await stocked(cat, null, product('pf-cat-1', 5001, 'Catalog Mug'))
+  }, 120_000)
+
+  it('keeps an order’s fulfillment through a version restore over REST and the Local API, so paying again sends nothing', async () => {
+    const before = creates(cat.printify).length
+    const o = await order(cat, catItem)
+    await pay(cat, o.id)
+    expect(creates(cat.printify).length).toBe(before + 1)
+    const sent = await fulfillmentOf(cat, o.id)
+    expect(sent.externalId).toBe(`pf-order-${before + 1}`)
+    const first = (await versionsOf(cat, 'orders', o.id))[0]!
+    expect(first.version.fulfillment?.externalId ?? null).toBeNull() // the version from before it was sent
+    const restored = await rest(cat, `/orders/versions/${first.id}`, { user: 'admin', body: '{}' })
+    expect(restored.status).toBe(200)
+    const after = await get(cat, o.id)
+    expect(after.status).toBe('pending') // the rest of the version came back
+    expect([after.fulfillment.externalId, after.fulfillment.status]).toEqual([sent.externalId, sent.status])
+    await pay(cat, o.id)
+    expect(creates(cat.printify).length).toBe(before + 1)
+    await cat.payload.restoreVersion({ collection: 'orders', id: first.id })
+    expect((await fulfillmentOf(cat, o.id)).externalId).toBe(sent.externalId)
+    await pay(cat, o.id)
+    expect(creates(cat.printify).length).toBe(before + 1)
+
+    // An unknown order stays unknown through a restore, and is not sent again on its own.
+    const u = await unknownOrder(cat, catItem)
+    const sentU = creates(cat.printify).length
+    const firstU = (await versionsOf(cat, 'orders', u.id))[0]!
+    expect((await rest(cat, `/orders/versions/${firstU.id}`, { user: 'admin', body: '{}' })).status).toBe(200)
+    expect((await fulfillmentOf(cat, u.id)).status).toBe('unknown')
+    await pay(cat, u.id)
+    expect(creates(cat.printify).length).toBe(sentU)
+  })
+
+  it('ignores fulfillment written by the Local API with its default overrideAccess, and by nested writes started inside the plugin’s own write', async () => {
+    const u = await unknownOrder(cat, catItem)
+    await cat.payload.update({ collection: 'orders', id: u.id, data: { fulfillment: { status: null, externalId: 'pf-local' } } as never })
+    expect([(await fulfillmentOf(cat, u.id)).status, (await fulfillmentOf(cat, u.id)).externalId ?? null]).toEqual(['unknown', null])
+
+    // A host hook writes another order's fulfillment from inside the plugin's write of this one.
+    const ran = nested.ran
+    const o = await order(cat, catItem)
+    nested.target = String(u.id)
+    await pay(cat, o.id)
+    expect(nested.ran).toBe(ran + 1)
+    expect([(await fulfillmentOf(cat, u.id)).status, (await fulfillmentOf(cat, u.id)).externalId ?? null]).toEqual(['unknown', null])
+    // ... and of the very order the plugin is writing.
+    const o2 = await order(cat, catItem)
+    nested.target = String(o2.id)
+    const before = creates(cat.printify).length
+    await pay(cat, o2.id)
+    expect(nested.ran).toBe(ran + 2)
+    expect((await fulfillmentOf(cat, o2.id)).externalId).toBe(`pf-order-${before + 1}`)
+  })
+
+  it('records the plugin’s result when a host hook updates the same order from inside the plugin’s write', async () => {
+    const o = await order(cat, catItem)
+    const before = creates(cat.printify).length
+    const ran = nestedBefore.ran
+    nestedBefore.on = true
+    await pay(cat, o.id)
+    expect(nestedBefore.ran).toBe(ran + 1)
+    expect(creates(cat.printify).length).toBe(before + 1)
+    const after = await get(cat, o.id)
+    expect([after.fulfillment.externalId, after.fulfillment.status]).toEqual([`pf-order-${before + 1}`, 'on-hold'])
+    await cat.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+    await pay(cat, o.id)
+    expect(creates(cat.printify).length).toBe(before + 1)
+  })
+
+  it('still records the plugin’s result when a host hook changes it inside the plugin’s write', async () => {
+    const o = await order(cat, catItem)
+    const before = creates(cat.printify).length
+    nestedBefore.on = true
+    nestedBefore.change = true
+    try {
+      await pay(cat, o.id)
+    } finally {
+      nestedBefore.change = false
+    }
+    expect(creates(cat.printify).length).toBe(before + 1)
+    expect(await fulfillmentOf(cat, o.id)).toMatchObject({ externalId: `pf-order-${before + 1}`, status: 'on-hold' })
+  })
+
+  it('marks a duplicated order copied and never sends it: REST duplicate (the admin button), the Local API, a copy paid later, and a copy of a copy', async () => {
+    const before = creates(cat.printify).length
+    const paid = await order(cat, catItem)
+    await pay(cat, paid.id)
+    expect(creates(cat.printify).length).toBe(before + 1)
+    const sent = creates(cat.printify).length
+
+    // The admin's Duplicate button posts to this same REST route.
+    const dup = await rest(cat, `/orders/${paid.id}/duplicate`, { user: 'admin', body: '{}' })
+    expect(dup.status).toBeLessThan(300)
+    const copy = await get(cat, dup.body.doc.id)
+    expect(copy.status).toBe('processing')
+    expect([copy.fulfillment.status, copy.fulfillment.externalId ?? null]).toEqual(['copied', null])
+    // Paid again later: still never sent.
+    await cat.payload.update({ collection: 'orders', id: copy.id, data: { status: 'pending' } as never })
+    await pay(cat, copy.id)
+    expect((await fulfillmentOf(cat, copy.id)).status).toBe('copied')
+
+    const local = (await cat.payload.duplicate({ collection: 'orders', id: paid.id })) as Doc
+    expect((await fulfillmentOf(cat, local.id)).status).toBe('copied')
+
+    const pending = await order(cat, catItem)
+    const pendingCopy = (await rest(cat, `/orders/${pending.id}/duplicate`, { user: 'admin', body: '{}' })).body.doc
+    expect((await fulfillmentOf(cat, pendingCopy.id)).status).toBe('copied')
+    await pay(cat, pendingCopy.id)
+    const ofCopy = (await rest(cat, `/orders/${copy.id}/duplicate`, { user: 'admin', body: '{}' })).body.doc
+    expect((await fulfillmentOf(cat, ofCopy.id)).status).toBe('copied')
+    await cat.payload.update({ collection: 'orders', id: ofCopy.id, data: { status: 'pending' } as never })
+    await pay(cat, ofCopy.id)
+    expect(creates(cat.printify).length).toBe(sent)
+
+    // Settling a copy is refused and sends nothing.
+    const calls = cat.printify.calls.length
+    await withSettle(cat, RESEND, async () => {
+      for (const body of [{ outcome: 'sent', printifyId: 'pf-order-1' }, { outcome: 'resend' }]) expect((await settleOver(cat, copy.id, 'admin', body)).status).toBe(409)
+    })
+    expect(cat.printify.calls.length).toBe(calls)
+    // The original keeps its own record.
+    expect((await fulfillmentOf(cat, paid.id)).externalId).toBe(`pf-order-${before + 1}`)
+  })
+
+  it('ships what the sync linked, whatever an editor writes to a product’s or variant’s Printify fields', async () => {
+    const it2 = await stocked(cat, null, product('pf-cat-2', 5002, 'Catalog Cup'))
+    const pv = await rest(cat, `/variants/${it2.variant}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ printify: { variantId: 2002, sku: 'X' } }) })
+    const pp = await rest(cat, `/products/${it2.product}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ printify: { productId: 'pf-dear', shopId: '999' } }) })
+    expect([pv.status, pp.status]).toEqual([200, 200])
+    expect((await variantDoc(cat, it2.variant)).printify.variantId).toBe(5002)
+    expect((await productDoc(cat, it2.product)).printify).toMatchObject({ productId: 'pf-cat-2', shopId: SHOP })
+    const before = creates(cat.printify).length
+    const o = await order(cat, it2)
+    await pay(cat, o.id)
+    const sent = creates(cat.printify).slice(before)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.body!.line_items).toEqual([{ product_id: 'pf-cat-2', variant_id: 5002, quantity: 2 }])
+  })
+
+  it('unpublishes only the product the sync linked when Printify deletes one, after editors tried to repoint links', async () => {
+    const x = await stocked(cat, null, product('pf-cat-x', 5003, 'Catalog X'))
+    const y = await stocked(cat, null, product('pf-cat-y', 5004, 'Catalog Y'))
+    await rest(cat, `/products/${y.product}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ printify: { productId: 'pf-taken' } }) })
+    await rest(cat, `/products/${x.product}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ printify: { productId: 'pf-cat-y' } }) })
+    const wh = await webhook(cat, { id: 'evt-del-y', type: 'product:deleted', resource: { id: 'pf-cat-y', type: 'product' } })
+    expect(wh.status).toBe(200)
+    const [xd, yd] = [await productDoc(cat, x.product), await productDoc(cat, y.product)]
+    expect([xd._status, xd.printify.productId]).toEqual(['published', 'pf-cat-x'])
+    expect([yd._status, yd.printify.productId]).toEqual(['draft', 'pf-cat-y'])
+  })
+
+  it('pushes price and visibility edits only to the product the sync linked', async () => {
+    const own = await stocked(cat, null, product('pf-cat-own', 5005, 'Catalog Own'))
+    cat.printify.state.products.set('pf-cat-own', { ...product('pf-cat-own', 5005, 'Catalog Own'), is_locked: false })
+    cat.printify.state.products.set('pf-foreign', { ...product('pf-foreign', 5005, 'Not ours'), is_locked: false })
+    const saved = { prices: cat.opts.pushPrices, visibility: cat.opts.pushVisibility }
+    cat.opts.pushPrices = true
+    cat.opts.pushVisibility = true
+    try {
+      const before = cat.printify.calls.length
+      await rest(cat, `/products/${own.product}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ printify: { productId: 'pf-foreign' } }) })
+      await rest(cat, `/variants/${own.variant}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ printify: { variantId: 9999 } }) })
+      expect((await rest(cat, `/variants/${own.variant}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ priceInUSD: 1700 }) })).status).toBe(200)
+      expect((await rest(cat, `/products/${own.product}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ _status: 'draft' }) })).status).toBe(200)
+      const calls = cat.printify.calls.slice(before).map((c) => `${c.method} ${c.path}`)
+      expect(calls.some((c) => c.includes('pf-foreign'))).toBe(false)
+      expect(calls).toContain(`PUT /shops/${SHOP}/products/pf-cat-own.json`)
+      expect(calls).toContain(`POST /shops/${SHOP}/products/pf-cat-own/unpublish.json`)
+      const put = cat.printify.calls.slice(before).find((c) => c.method === 'PUT')!
+      expect(put.body!.variants).toEqual([{ id: 5005, price: 1700, is_enabled: true }])
+    } finally {
+      cat.opts.pushPrices = saved.prices
+      cat.opts.pushVisibility = saved.visibility
+    }
+  })
+
+  it('starts a duplicated product or variant unlinked, and keeps the link through a version restore', async () => {
+    const src = await stocked(cat, null, product('pf-cat-dup', 5006, 'Catalog Dup'))
+    const pdup = await rest(cat, `/products/${src.product}/duplicate`, { user: 'admin', body: '{}' })
+    expect(pdup.status).toBeLessThan(300)
+    expect((await productDoc(cat, pdup.body.doc.id)).printify?.productId ?? null).toBeNull()
+    const vdup = (await cat.payload.duplicate({ collection: 'variants', id: src.variant, draft: true })) as Doc
+    expect((await variantDoc(cat, vdup.id)).printify?.variantId ?? null).toBeNull()
+    const linked = await cat.payload.find({ collection: 'products', where: { 'printify.productId': { equals: 'pf-cat-dup' } }, draft: true, depth: 0 })
+    expect(linked.docs.map((d) => String(d.id))).toEqual([src.product])
+
+    // A product made by hand, later linked: restoring its first version keeps the link.
+    const hand = (await cat.payload.create({ collection: 'products', draft: true, data: { title: 'Made by hand', printify: { productId: 'pf-seed' } } as never })) as Doc
+    expect((await productDoc(cat, hand.id)).printify?.productId ?? null).toBeNull() // seed code can't link a product
+    const first = (await versionsOf(cat, 'products', hand.id))[0]!
+    // Linked the way the sync writes it, with the plugin's own grant.
+    const link = { productId: 'pf-cat-hand', shopId: SHOP }
+    await asPlugin({ collection: 'products', id: hand.id, field: 'printify', values: link }, (context) =>
+      cat.payload.update({ collection: 'products', id: hand.id, data: { printify: link } as never, context }) as Promise<Doc>,
+    )
+    expect((await productDoc(cat, hand.id)).printify.productId).toBe('pf-cat-hand')
+    expect((await rest(cat, `/products/versions/${first.id}`, { user: 'admin', body: '{}' })).status).toBe(200)
+    expect((await cat.payload.findByID({ collection: 'products', id: hand.id, depth: 0 })).printify).toMatchObject({ productId: 'pf-cat-hand' })
+  })
+
+  it('sends nothing when a variant’s product is changed away from the one the sync linked, until a sync puts it back', async () => {
+    const mine = await stocked(cat, null, product('pf-cat-r1', 5010, 'Catalog Mine'))
+    const other = await stocked(cat, null, product('pf-cat-r2', 5011, 'Catalog Other'))
+    const moved = await rest(cat, `/variants/${mine.variant}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ product: other.product }) })
+    expect(moved.status).toBe(200)
+    const before = creates(cat.printify).length
+    const o = await order(cat, mine)
+    await pay(cat, o.id)
+    expect(creates(cat.printify).length).toBe(before)
+    const failed = await fulfillmentOf(cat, o.id)
+    expect(failed.status).toBe('failed')
+    expect(failed.error).toMatch(/Printify shop sync/)
+    // A sync of the Printify product puts the variant back under its product; the order then sends.
+    await syncPrintifyProduct(cat.payload, cat.opts, null, product('pf-cat-r1', 5010, 'Catalog Mine'))
+    const v = await variantDoc(cat, mine.variant)
+    expect(String(v.product)).toBe(mine.product)
+    expect(v.printify).toMatchObject({ variantId: 5010, productId: 'pf-cat-r1' })
+    // The other product's sync leaves a variant linked elsewhere alone.
+    await syncPrintifyProduct(cat.payload, cat.opts, null, product('pf-cat-r2', 5011, 'Catalog Other'))
+    expect(String((await variantDoc(cat, mine.variant)).product)).toBe(mine.product)
+    await cat.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+    await pay(cat, o.id)
+    const sent = creates(cat.printify).slice(before)
+    expect(sent.map((c) => c.body!.line_items)).toEqual([[{ product_id: 'pf-cat-r1', variant_id: 5010, quantity: 2 }]])
+  })
+
+  it('sends nothing for a variant synced without its Printify product until a sync fills it in, even when nothing changed in Printify', async () => {
+    const p = product('pf-cat-old', 5012, 'Catalog Old')
+    const old = await stocked(cat, null, p)
+    // As an earlier release left it: no Printify product on the variant, in the document and its versions.
+    const id = cat.payload.db.versions['variants']!.base.Types.ObjectId
+    await cat.payload.db.collections['variants']!.updateOne({ _id: new id(old.variant) }, { $unset: { 'printify.productId': 1 } })
+    await cat.payload.db.versions['variants']!.updateMany({ parent: new id(old.variant) }, { $unset: { 'version.printify.productId': 1 } })
+    expect((await variantDoc(cat, old.variant)).printify.productId ?? null).toBeNull()
+    const before = creates(cat.printify).length
+    const o = await order(cat, old)
+    await pay(cat, o.id)
+    expect(creates(cat.printify).length).toBe(before)
+    expect((await fulfillmentOf(cat, o.id)).status).toBe('failed')
+    await syncPrintifyProduct(cat.payload, cat.opts, null, p)
+    expect((await variantDoc(cat, old.variant)).printify).toMatchObject({ variantId: 5012, productId: 'pf-cat-old' })
+    const variants = (await cat.payload.find({ collection: 'variants', where: { product: { equals: old.product } }, depth: 0, draft: true })).docs
+    expect(variants).toHaveLength(1) // filled in, not duplicated
+    await cat.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+    await pay(cat, o.id)
+    expect(creates(cat.printify).slice(before).map((c) => c.body!.line_items)).toEqual([[{ product_id: 'pf-cat-old', variant_id: 5012, quantity: 2 }]])
+  })
+
+  it('keeps two products that offer the same Printify variant apart', async () => {
+    const a = await stocked(cat, null, product('pf-cat-s1', 5020, 'Catalog Shared A'))
+    const b = await stocked(cat, null, product('pf-cat-s2', 5020, 'Catalog Shared B'))
+    await syncPrintifyProduct(cat.payload, cat.opts, null, product('pf-cat-s1', 5020, 'Catalog Shared A'))
+    expect((await variantDoc(cat, a.variant)).printify.productId).toBe('pf-cat-s1')
+    expect((await variantDoc(cat, b.variant)).printify.productId).toBe('pf-cat-s2')
+    expect(String((await variantDoc(cat, b.variant)).product)).toBe(b.product)
+    const before = creates(cat.printify).length
+    for (const item of [a, b]) await pay(cat, (await order(cat, item)).id)
+    expect(creates(cat.printify).slice(before).map((c) => c.body!.line_items[0].product_id)).toEqual(['pf-cat-s1', 'pf-cat-s2'])
+  })
+
+  it('lets the sync’s own writes land: a resync updates the link and adds new variants linked', async () => {
+    const p1 = product('pf-cat-sync', 5007, 'Catalog Sync')
+    const first = await stocked(cat, null, p1)
+    const was = (await productDoc(cat, first.product)).printify.syncedAt
+    await new Promise((r) => setTimeout(r, 5))
+    const p2 = { ...p1, print_provider_id: 7, options: [{ name: 'Size', type: 'size', values: [{ id: 5007, title: '11 oz' }, { id: 5008, title: '15 oz' }] }], variants: [...p1.variants, { id: 5008, price: 1800, title: '15 oz', is_enabled: true, options: [5008] }] }
+    await syncPrintifyProduct(cat.payload, cat.opts, null, p2)
+    const now = (await productDoc(cat, first.product)).printify
+    expect(now.printProviderId).toBe(7)
+    expect(now.syncedAt).not.toBe(was)
+    const vs = (await cat.payload.find({ collection: 'variants', where: { product: { equals: first.product } }, depth: 0, draft: true })).docs as Doc[]
+    expect(vs.map((v) => v.printify.variantId).sort()).toEqual([5007, 5008])
   })
 })
 
@@ -519,13 +1208,19 @@ describe('tenancy, with Payload’s multi-tenant plugin', () => {
         userHasAccessToAllTenants: (user) => (user as Doc).roles?.includes('admin') === true,
       }) as Plugin,
       resolve: () => owner,
-    })
+    }, { staffManage: true })
     tenantA = String((await many.payload.create({ collection: 'tenants' as never, data: { name: 'Store A' } as never })).id)
     tenantB = String((await many.payload.create({ collection: 'tenants' as never, data: { name: 'Store B' } as never })).id)
     owner = tenantA
     itemA = await stocked(many, tenantA, product('pf-prod-a', 2001, 'Store A Mug'))
     // Store B's copy of a Printify product, as if another integration had put it there.
     itemB = await stocked(many, tenantB, product('pf-prod-b', 3001, 'Store B Mug'))
+    // Per-site admins: staff for one store each.
+    for (const [name, tenant] of [
+      ['staff-a', tenantA],
+      ['staff-b', tenantB],
+    ] as const)
+      many.users[name] = await many.payload.create({ collection: 'users', data: { email: `${name}@example.com`, password: PASSWORD, roles: ['staff'], tenants: [{ tenant }] } as never })
   }, 120_000)
 
   const tenantOf = (d: Doc) => String(d.tenant?.id ?? d.tenant)
@@ -577,6 +1272,32 @@ describe('tenancy, with Payload’s multi-tenant plugin', () => {
     expect((await get(many, a.id)).fulfillment).toMatchObject({ externalId: 'pf-a-claim', status: 'on-hold' })
   })
 
+  it('lets a store’s own admin settle its orders, and refuses each store’s admin the other store’s orders', async () => {
+    // B's order, unknown (written directly: the plugin never sends B's orders).
+    const b = await order(many, itemB, { tenant: tenantB })
+    await many.payload.db.updateOne({ collection: 'orders', where: { id: { equals: b.id } }, data: { status: 'processing', fulfillment: { provider: 'printify', status: 'unknown' } } })
+    many.printify.state.orders.set('pf-b-sent', { id: 'pf-b-sent', status: 'on-hold', external_id: String(b.id) })
+    const a = await order(many, itemA, { tenant: tenantA })
+    many.printify.state.create = () => new Response('Bad gateway', { status: 502 })
+    await pay(many, a.id)
+    many.printify.state.create = (n) => Response.json({ id: `pf-order-${n}` })
+    many.printify.state.orders.set('pf-a-sent', { id: 'pf-a-sent', status: 'on-hold', external_id: String(a.id) })
+    const calls = many.printify.calls.length
+    for (const [user, id, printifyId] of [
+      ['staff-b', a.id, 'pf-a-sent'],
+      ['staff-a', b.id, 'pf-b-sent'],
+      ['staff-b', b.id, 'pf-b-sent'],
+      ['customer', a.id, 'pf-a-sent'],
+    ] as const)
+      expect((await settleOver(many, id, user, { outcome: 'sent', printifyId })).status, `${user} on ${id === a.id ? 'A' : 'B'}`).toBe(403)
+    expect(many.printify.calls.length).toBe(calls)
+    expect((await get(many, a.id)).fulfillment.status).toBe('unknown')
+    expect((await get(many, b.id)).fulfillment.status).toBe('unknown')
+    const res = await settleOver(many, a.id, 'staff-a', { outcome: 'sent', printifyId: 'pf-a-sent' })
+    expect(res.status).toBe(200)
+    expect((await get(many, a.id)).fulfillment).toMatchObject({ externalId: 'pf-a-sent', status: 'on-hold' })
+  })
+
   it('copies an order event onto store A’s order only, even when a store B order carries the same Printify id', async () => {
     const twin = async () => {
       const b = await order(many, itemB, { tenant: tenantB })
@@ -614,39 +1335,131 @@ describe('without database transactions', () => {
     bareItem = await stocked(bare, null, product('pf-prod-9', 9001, 'Test Tote'))
   }, 120_000)
 
-  it('sends a paid order exactly once when two or three saves that pay it race', async () => {
-    for (let round = 0; round < 5; round++) {
+  /** Runs `fn` with `allowUnguardedSends` on, then turns it off again. */
+  async function unguarded<T>(fn: () => Promise<T>): Promise<T> {
+    bare.opts.allowUnguardedSends = true
+    try {
+      return await fn()
+    } finally {
+      bare.opts.allowUnguardedSends = false
+    }
+  }
+
+  it('sends nothing and marks a paid order failed, so it can be sent once sending is allowed', async () => {
+    const o = await order(bare, bareItem)
+    const before = creates(bare.printify).length
+    await pay(bare, o.id)
+    expect(creates(bare.printify).length).toBe(before)
+    const failed = (await get(bare, o.id)).fulfillment
+    expect(failed).toMatchObject({ provider: 'printify', status: 'failed' })
+    expect(failed.error).toMatch(/needs MongoDB transactions/)
+    expect(failed.externalId ?? null).toBeNull()
+    // Saving it again sends nothing either.
+    await bare.payload.update({ collection: 'orders', id: o.id, data: { customerEmail: 'again@example.com' } as never })
+    expect(creates(bare.printify).length).toBe(before)
+    // Once the host allows it, pending then processing sends it, once.
+    await unguarded(async () => {
+      await bare.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+      await pay(bare, o.id)
+    })
+    expect(creates(bare.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
+    expect((await get(bare, o.id)).fulfillment).toMatchObject({ externalId: `pf-order-${before + 1}`, status: 'on-hold', error: null })
+  })
+
+  it('refuses to settle either way, without reading Printify or writing', async () => {
+    const o = await order(bare, bareItem)
+    await bare.payload.db.updateOne({ collection: 'orders', where: { id: { equals: o.id } }, data: { status: 'processing', fulfillment: { provider: 'printify', status: 'unknown', unknownAt: new Date(Date.now() - 3_600_000).toISOString() } } })
+    const calls = bare.printify.state.calls.length
+    for (const body of [{ outcome: 'resend' }, { outcome: 'sent', printifyId: 'pf-order-1' }]) {
+      const answer = await withSettle(bare, RESEND, () => settleOver(bare, o.id, 'admin', body))
+      expect(answer.status).toBe(500)
+      expect(answer.body.error).toMatch(/needs MongoDB transactions/)
+    }
+    expect(bare.printify.state.calls.length).toBe(calls)
+    expect((await get(bare, o.id)).fulfillment.status).toBe('unknown')
+  })
+
+  describe('with allowUnguardedSends', () => {
+    it('sends a paid order exactly once when two or three saves that pay it race', async () => {
+      for (let round = 0; round < 5; round++) {
+        const o = await order(bare, bareItem)
+        const before = creates(bare.printify).length
+        await unguarded(() => Promise.allSettled([pay(bare, o.id), pay(bare, o.id), ...(round % 2 ? [pay(bare, o.id)] : [])]))
+        expect(creates(bare.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
+        expect((await get(bare, o.id)).fulfillment).toMatchObject({ externalId: `pf-order-${before + 1}`, status: 'on-hold', error: null })
+      }
+    })
+
+    it('shows the order as sending while the create is out, and refuses a resend then', async () => {
+      const o = await order(bare, bareItem)
+      let during: Doc | undefined
+      let resend: unknown
+      const admin = await reqAs(bare, 'admin')
+      const before = creates(bare.printify).length
+      bare.printify.state.create = async (n) => {
+        during = await get(bare, o.id)
+        resend = await withSettle(bare, { resend: true, resendAfterMinutes: 10 }, () => settleUnknownOrder(bare.payload, { order: o.id, outcome: 'resend', req: admin })).catch((e: unknown) => e)
+        return Response.json({ id: `pf-order-${n}` })
+      }
+      await unguarded(() => pay(bare, o.id))
+      bare.printify.state.create = (n) => Response.json({ id: `pf-order-${n}` })
+      expect(during!.fulfillment).toMatchObject({ provider: 'printify', status: 'sending' })
+      expect(during!.fulfillment.sendingAt).toBeTruthy()
+      expect(during!.fulfillment.error).toContain(`external_id ${o.id}`)
+      expect(resend).toBeInstanceOf(PrintifySettleError)
+      expect((resend as PrintifySettleError).status).toBe(409)
+      expect(creates(bare.printify).length).toBe(before + 1)
+      expect((await get(bare, o.id)).fulfillment).toMatchObject({ status: 'on-hold', error: null })
+    })
+
+    it('creates no second Printify order when a save that read the order before the send writes over its record', async () => {
       const o = await order(bare, bareItem)
       const before = creates(bare.printify).length
-      await Promise.allSettled([pay(bare, o.id), pay(bare, o.id), ...(round % 2 ? [pay(bare, o.id)] : [])])
+      slowHost.email = 'slow-bare@example.com'
+      slowHost.ms = 300
+      try {
+        await unguarded(async () => {
+          const slow = rest(bare, `/orders/${o.id}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ customerEmail: slowHost.email }) })
+          await new Promise((r) => setTimeout(r, 50))
+          await pay(bare, o.id)
+          await slow
+        })
+      } finally {
+        slowHost.email = null
+      }
+      expect(creates(bare.printify).length).toBe(before + 1)
+      // The save may have written back the order as it was mid-send. Pending then processing creates
+      // nothing more, and a resend by staff records the Printify order made the first time.
+      await unguarded(async () => {
+        await bare.payload.update({ collection: 'orders', id: o.id, data: { status: 'pending' } as never })
+        await pay(bare, o.id)
+      })
+      expect(creates(bare.printify).length).toBe(before + 1)
+      if (!(await get(bare, o.id)).fulfillment.externalId) {
+        await aged(bare, o.id)
+        const admin = await reqAs(bare, 'admin')
+        const result = await unguarded(() => withSettle(bare, RESEND, () => settleUnknownOrder(bare.payload, { order: o.id, outcome: 'resend', req: admin })))
+        expect(result.foundInPrintify).toBe(true)
+      }
       expect(creates(bare.printify).slice(before).map((c) => c.body!.external_id)).toEqual([String(o.id)])
-      expect((await get(bare, o.id)).fulfillment).toMatchObject({ externalId: `pf-order-${before + 1}`, status: 'on-hold', error: null })
-    }
-  })
+      expect((await get(bare, o.id)).fulfillment).toMatchObject({ externalId: `pf-order-${before + 1}` })
+    })
 
-  it('shows the order as unknown while the create is out, so a crash mid-send leaves it true', async () => {
-    const o = await order(bare, bareItem)
-    let during: Doc | undefined
-    bare.printify.state.create = async (n) => {
-      during = await get(bare, o.id)
-      return Response.json({ id: `pf-order-${n}` })
-    }
-    await pay(bare, o.id)
-    bare.printify.state.create = (n) => Response.json({ id: `pf-order-${n}` })
-    expect(during!.fulfillment).toMatchObject({ provider: 'printify', status: 'unknown' })
-    expect(during!.fulfillment.error).toContain(`external_id ${o.id}`)
-    expect((await get(bare, o.id)).fulfillment).toMatchObject({ status: 'on-hold', error: null })
-  })
-
-  it('lets exactly one of two resends at once win, and sends once', async () => {
-    const o = await unknownOrder(bare, bareItem)
-    const before = creates(bare.printify).length
-    const admin = await reqAs(bare, 'admin')
-    const results = await Promise.allSettled([
-      settleUnknownOrder(bare.payload, { order: o.id, outcome: 'resend', req: admin }),
-      settleUnknownOrder(bare.payload, { order: o.id, outcome: 'resend', req: admin }),
-    ])
-    expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected'])
-    expect(creates(bare.printify).length).toBe(before + 1)
+    it('lets exactly one of two resends at once win, and sends once', async () => {
+      const o = await unguarded(() => unknownOrder(bare, bareItem))
+      await aged(bare, o.id)
+      const before = creates(bare.printify).length
+      const admin = await reqAs(bare, 'admin')
+      const results = await unguarded(() =>
+        withSettle(bare, RESEND, () =>
+          Promise.allSettled([
+            settleUnknownOrder(bare.payload, { order: o.id, outcome: 'resend', req: admin }),
+            settleUnknownOrder(bare.payload, { order: o.id, outcome: 'resend', req: admin }),
+          ]),
+        ),
+      )
+      expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected'])
+      expect(creates(bare.printify).length).toBe(before + 1)
+    })
   })
 })

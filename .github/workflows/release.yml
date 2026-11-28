@@ -1,25 +1,47 @@
-# Release: pushing a version tag (vX.Y.Z) builds, tests and *stages* the package on npm.
-# Nothing goes public until the npm account that owns the extantape org approves it with 2FA
-# (npmjs.com → your avatar → Staged Packages → Approve, or `npm stage approve <id>`).
-# No token is stored: npm trusted publishing (OIDC) lets only this workflow stage.
+# Release: pushing a version tag (vX.Y.Z) publishes the package straight to npm. No approval step follows,
+# so tag only a release that is ready to be public, and push its commit to main first.
+# The build job checks the tag, tests, builds and packs the package. It holds no publishing rights.
+# The publish job runs in the npm-publish environment and publishes the packed file with provenance
+# through npm trusted publishing (OIDC). No token is stored. Confirm the release with `npm view`.
+# A rerun for a version already on npm fails at the publish step, because npm never overwrites a version.
+# The owner publishes a new package's first version by hand.
 name: Release
 on:
   push:
     tags: ['v*']
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 jobs:
-  stage:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # fetch-depth: 0 above brings every branch, so origin/main is here and the history is complete.
+      - name: Tagged commit is on main
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
+            echo "::error::The checkout is shallow, so the main check can't run."; exit 1
+          fi
+          COMMIT=$(git rev-parse --verify "$GITHUB_SHA^{commit}")
+          if [ "$(git rev-parse HEAD)" != "$COMMIT" ]; then
+            echo "::error::The checkout isn't the tagged commit."; exit 1
+          fi
+          if ! MAIN=$(git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}"); then
+            echo "::error::origin/main wasn't fetched, so the main check can't run."; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" "$MAIN"; then
+            echo "::error::$GITHUB_REF_NAME points at a commit that isn't on main. Push it to main first, then tag again."; exit 1
+          fi
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 24
           cache: npm
-          registry-url: https://registry.npmjs.org
-      - run: npm install -g npm@^11.15.0
+      - run: npm install -g --ignore-scripts npm@11.21.3
       - run: npm ci
       - name: GitHub description matches package.json
         env:
@@ -29,9 +51,73 @@ jobs:
             || { echo "::error::GitHub's description differs from package.json: set it with gh repo edit --description from package.json, then re-tag."; exit 1; }
       - name: Tag matches package.json
         run: test "${GITHUB_REF_NAME#v}" = "$(node -p "require('./package.json').version")"
-      # prepublishOnly (typecheck, tests) and prepack (build) run as for npm publish.
-      - name: Stage on npm
+      - name: Typecheck and test
+        run: npm run typecheck && npm test
+      # npm pack --ignore-scripts skips prepack, so the build runs here first.
+      - name: Build and pack
         run: |
+          set -euo pipefail
+          npm run build
+          NAME=$(node -p "require('./package.json').name")
           VERSION=$(node -p "require('./package.json').version")
           case "$VERSION" in *-*) TAG=next ;; *) TAG=latest ;; esac
-          npm stage publish --access public --provenance --tag "$TAG"
+          OUT="$RUNNER_TEMP/release"
+          mkdir -p "$OUT"
+          npm pack --ignore-scripts --pack-destination "$OUT"
+          TGZ="$(echo "${NAME#@}" | tr / -)-$VERSION.tgz"
+          [ -f "$OUT/$TGZ" ] || { echo "::error::npm pack didn't write $TGZ."; exit 1; }
+          printf '%s\t%s\t%s\t%s\n' "$NAME" "$VERSION" "$TAG" "$TGZ" > "$OUT/manifest.tsv"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-packages
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+  # Publishes what the build job packed. It installs nothing from the project and runs none of its scripts.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-publish
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-packages
+          path: release
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm install -g --ignore-scripts npm@11.21.3
+      - name: Publish to npm
+        working-directory: release
+        run: |
+          set -euo pipefail
+          WANT="${GITHUB_REF_NAME#v}"
+          [ -s manifest.tsv ] || { echo "::error::The build job packed nothing."; exit 1; }
+          # Check every package and its tarball before publishing any of them.
+          while IFS=$'\t' read -r NAME VERSION TAG TGZ EXTRA <&3; do
+            if ! [[ "$NAME" =~ ^@extantape/[a-z0-9-]+$ ]] || [ "$VERSION" != "$WANT" ] || [ -n "$EXTRA" ]; then
+              echo "::error::Unexpected package in the build: $NAME $VERSION"; exit 1
+            fi
+            # A stable version only ever goes to latest. A prerelease never does here.
+            case "$VERSION" in
+              *-*) [ "$TAG" = next ] ;;
+              *) [ "$TAG" = latest ] ;;
+            esac || { echo "::error::Unexpected dist-tag $TAG for $NAME@$VERSION"; exit 1; }
+            case "$TGZ" in */*|.*|"") echo "::error::Unexpected file name: $TGZ"; exit 1 ;; *.tgz) ;;
+              *) echo "::error::Unexpected file name: $TGZ"; exit 1 ;;
+            esac
+            [ -f "$TGZ" ] || { echo "::error::$TGZ is missing from the build."; exit 1; }
+            INSIDE=$(tar -xzOf "$TGZ" package/package.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s);console.log(p.name+"@"+p.version)})')
+            [ "$INSIDE" = "$NAME@$VERSION" ] || { echo "::error::$TGZ holds $INSIDE, not $NAME@$VERSION."; exit 1; }
+          done 3< manifest.tsv
+          [ -z "$(cut -f1 manifest.tsv | sort | uniq -d)" ] || { echo "::error::A package appears twice in the build."; exit 1; }
+          # Every package checked out, so publish them in the order the build job packed them.
+          while IFS=$'\t' read -r NAME VERSION TAG TGZ <&3; do
+            # "./" matters: without it npm reads a bare file name as a GitHub repository shorthand.
+            npm publish "./$TGZ" --ignore-scripts --access public --provenance --tag "$TAG"
+          done 3< manifest.tsv

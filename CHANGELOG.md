@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-11-28)
 
-Security release. Upgrade, then follow the steps under [Upgrading to the next release](README.md#upgrading-to-the-next-release) in the README: turn on MongoDB transactions (a replica set, with `transactionOptions` left on), remove host code that writes the Printify fields, give settling staff `update` access on orders, run `syncPrintifyShop` once, cancel any extra Printify orders for one shop order, check each product's Printify link, and keep the new hidden `printify-sends` collection out of tenant scoping and in your backups.
+Security release. Upgrade, then follow the steps under [Upgrading to 0.3.0](README.md#upgrading-to-030) in the README: turn on MongoDB transactions (a replica set, with `transactionOptions` left on), remove host code that writes the Printify fields, give settling staff `update` access on orders, run `syncPrintifyShop` once, cancel any extra Printify orders for one shop order, check each product's Printify link, and keep the new hidden `printify-sends` collection out of tenant scoping and in your backups.
 
 - **Settling needs the orders collection's `update` access for that order,** as well as `access.manage`, which is now called with `{ req, id, data }`. A query passes only when the order matches it; an empty query, or an empty `and` or `or` list at any depth, is a 403. On a multi-tenant host, a store's admins settle only that store's orders. Missing orders answer 404.
 - **Printify fields are written only by the plugin.** An order's `fulfillment`, a product's `printify` group and a variant's `printify.variantId` and `printify.productId` keep their stored values on every other write: REST, GraphQL, the admin, the Local API with or without `overrideAccess`, host hooks, version restores and duplicates. The rest of the save goes through. Remove host code that writes these fields.

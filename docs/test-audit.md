@@ -2,7 +2,7 @@
 
 Newest first.
 
-## 2026-11-28: security release (Unreleased)
+## 2026-11-28: security release (0.3.0)
 
 Suite: 162 tests in 6 files, run twice. Printify is always a fake `fetch`. "Real database" means `test/real-db.test.ts`: a real Payload with the official ecommerce and multi-tenant plugins on an in-memory MongoDB replica set.
 

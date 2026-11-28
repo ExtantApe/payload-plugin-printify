@@ -210,7 +210,7 @@ them with `payload.db`: the plugin relies on them to send each order once.
 On a multi-tenant host, leave this collection out of the multi-tenant plugin's collections; it
 has no tenant field and no client reads it.
 
-## Upgrading to the next release
+## Upgrading to 0.3.0
 
 Writes from your own code to an order's `fulfillment`, a product's `printify` group or a variant's
 `printify.variantId` and `printify.productId` are now ignored, Local API included. Duplicated

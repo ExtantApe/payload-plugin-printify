@@ -1,6 +1,7 @@
 import type { CollectionSlug, Payload, Where } from 'payload'
 
 import type { PrintifyProduct } from './client'
+import { asPlugin } from './own'
 import type { ResolvedPrintifyOptions } from './types'
 
 /** Printify descriptions are HTML; shops get plain paragraphs. */
@@ -74,6 +75,20 @@ export function mapPrintifyProduct(p: PrintifyProduct) {
 
 type Doc = Record<string, unknown> & { id: string | number }
 const write = { overrideAccess: true, context: { disableRevalidate: true, audit: false, printify: true } } as const
+/**
+ * One sync write that sets a Printify link, under the grant that lets it through the lock (see
+ * own.ts). Throws if the saved document doesn't hold the link, so a sync never reports a link it
+ * didn't save.
+ */
+async function linked(payload: Payload, collection: CollectionSlug, id: unknown, data: Record<string, unknown> & { printify: Record<string, unknown> }) {
+  const { doc, saved } = await asPlugin({ collection, id, field: 'printify', values: data.printify, extra: write.context }, (context) =>
+    (id == null
+      ? payload.create({ collection, data: data as never, ...write, context })
+      : payload.update({ collection, id: id as string, data: data as never, ...write, context })) as unknown as Promise<Doc>,
+  )
+  if (!saved) throw new Error(`Printify link was not saved on ${collection} ${String(doc?.id ?? id ?? '(new)')}`)
+  return doc
+}
 
 /** Store operations scoped to the configured tenant (if any). */
 export function storeScope(payload: Payload, opts: ResolvedPrintifyOptions, tenantId: string | number | null) {
@@ -134,16 +149,26 @@ export async function syncPrintifyProduct(payload: Payload, opts: ResolvedPrinti
     },
     _status: m.published ? 'published' : 'draft',
   })
-  const product = (
-    existing
-      ? await payload.update({ collection: c('products'), id: existing.id, data: data as never, ...write })
-      : await payload.create({ collection: c('products'), data: data as never, ...write })
-  ) as unknown as Doc
+  const product = await linked(payload, c('products'), existing?.id, data)
 
-  const current = (
-    await payload.find({ collection: c('variants'), where: scoped({ product: { equals: product.id } }), limit: 500, depth: 0, draft: true, ...write })
-  ).docs as unknown as (Doc & { printify?: { variantId?: number | null } | null; _status?: string | null })[]
-  const byPrintifyId = new Map(current.map((v) => [v.printify?.variantId, v]))
+  // This product's variants: those the sync linked to this Printify product, wherever their
+  // product field points now (the sync puts it back), and, from earlier releases that didn't store
+  // the Printify product on the variant, unlinked-by-product ones under this product. A variant
+  // linked to another Printify product is left to that product's sync.
+  const found = (
+    await payload.find({
+      collection: c('variants'),
+      where: scoped({ or: [{ product: { equals: product.id } }, { 'printify.productId': { equals: p.id } }] }),
+      limit: 500,
+      depth: 0,
+      draft: true,
+      ...write,
+    })
+  ).docs as unknown as (Doc & { product?: unknown; printify?: { variantId?: number | null; productId?: string | null } | null; _status?: string | null })[]
+  const current = found.filter((v) => (v.printify?.productId ? v.printify.productId === p.id : String(v.product) === String(product.id)))
+  // One variant per Printify variant: prefer one already linked to this Printify product.
+  const byPrintifyId = new Map<number | null | undefined, (typeof current)[number]>()
+  for (const v of current) if (!byPrintifyId.has(v.printify?.variantId) || v.printify?.productId === p.id) byPrintifyId.set(v.printify?.variantId, v)
   const offered = new Set<number>()
   for (const v of m.variants) {
     offered.add(v.printifyId)
@@ -153,12 +178,11 @@ export async function syncPrintifyProduct(payload: Payload, opts: ResolvedPrinti
       options: v.optionValues.map((o) => optionIds.get(o)).filter(Boolean),
       [`${price}Enabled`]: true,
       [price]: v.price,
-      printify: { variantId: v.printifyId, sku: v.sku },
+      printify: { variantId: v.printifyId, productId: p.id, sku: v.sku },
       _status: m.published && v.available ? 'published' : 'draft',
     })
     const old = byPrintifyId.get(v.printifyId)
-    if (old) await payload.update({ collection: c('variants'), id: old.id, data: vdata as never, ...write })
-    else await payload.create({ collection: c('variants'), data: vdata as never, ...write })
+    await linked(payload, c('variants'), old?.id, vdata)
   }
   for (const old of current)
     if (old.printify?.variantId != null && !offered.has(old.printify.variantId) && old._status !== 'draft')

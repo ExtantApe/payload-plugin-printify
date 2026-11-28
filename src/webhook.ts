@@ -2,7 +2,8 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { CollectionSlug, Endpoint, PayloadRequest } from 'payload'
 
 import { clientOf } from './client'
-import { fulfillmentFromPrintify, UNKNOWN_OUTCOME } from './orders'
+import { fulfillmentFromPrintify, SENDING, UNKNOWN_OUTCOME } from './orders'
+import { asPlugin } from './own'
 import { settleFromPrintify } from './settle'
 import { storeScope, syncPrintifyProduct, unpublishPrintifyProduct } from './sync'
 import type { ResolvedPrintifyOptions } from './types'
@@ -59,16 +60,17 @@ export const webhookEndpoint = (opts: ResolvedPrintifyOptions): Endpoint => ({
       const order = (await payload.find({ collection: orders, where: scoped({ 'fulfillment.externalId': { equals: id } }), limit: 1, depth: 0 })).docs[0] as
         | { id: string; fulfillment?: Record<string, unknown> }
         | undefined
-      if (order)
-        await payload.update({
-          collection: orders,
-          id: order.id,
-          data: { fulfillment: { ...order.fulfillment, ...fulfillmentFromPrintify(await client.order(shopId, id)) } } as never,
-          context: { printify: true },
-        })
+      if (order) {
+        const fulfillment = { ...order.fulfillment, ...fulfillmentFromPrintify(await client.order(shopId, id)) }
+        const { saved } = await asPlugin({ collection: orders, id: order.id, field: 'fulfillment', values: fulfillment }, (context) =>
+          payload.update({ collection: orders, id: order.id, data: { fulfillment } as never, context }) as Promise<Record<string, unknown>>,
+        )
+        // Answer an error so Printify sends the event again.
+        if (!saved) throw new Error(`Printify order update was not saved on order ${String(order.id)}`)
+      }
       // Not ours by Printify id. If any order's create had an unclear outcome, this may be it:
       // Printify's order carries our order id as external_id.
-      else if ((await payload.find({ collection: orders, where: scoped({ 'fulfillment.status': { equals: UNKNOWN_OUTCOME } }), limit: 1, depth: 0 })).docs.length > 0)
+      else if ((await payload.find({ collection: orders, where: scoped({ 'fulfillment.status': { in: [UNKNOWN_OUTCOME, SENDING] } }), limit: 1, depth: 0 })).docs.length > 0)
         await settleFromPrintify(payload, opts, tenantId, await client.order(shopId, id))
     }
     return Response.json({ received: event.id })

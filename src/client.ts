@@ -65,6 +65,8 @@ export type PrintifyOrder = {
   id: string
   status: string
   external_id?: string
+  /** Printify returns the submitted `external_id` here too, as `shop_order_id`. */
+  metadata?: { shop_order_id?: string | number | null } | null
   shipments?: { carrier: string; number: string; url: string; delivered_at?: string | null }[]
 }
 
@@ -156,8 +158,9 @@ export class PrintifyClient {
   /**
    * Create an order. Sent once, never retried (not even on 429): if it fails with
    * `outcomeUnknown(error)`, check Printify for `external_id` before sending again.
-   * Printify's docs in this repo say nothing on whether a repeated `external_id`
-   * is refused, so nothing here relies on it.
+   * Printify's public docs say a second order with an `external_id` already in the shop is refused
+   * with a 409 that names the existing order; `sendPaidOrder` records that order when it does. That
+   * hasn't been tried against a real shop, so nothing relies on it to prevent a second order.
    */
   createOrder = (
     shopId: number | string,
@@ -172,7 +175,11 @@ export class PrintifyClient {
   ) => this.request<{ id: string }>('POST', `/shops/${shopId}/orders.json`, order, 0, false)
 
   order = (shopId: number | string, id: string) =>
-    this.request<PrintifyOrder>('GET', `/shops/${shopId}/orders/${id}.json`)
+    this.request<PrintifyOrder>('GET', `/shops/${shopId}/orders/${encodeURIComponent(id)}.json`)
+
+  /** One page of the shop's orders (50 a page; Printify's docs don't say in which order). */
+  ordersPage = (shopId: number | string, page: number) =>
+    this.request<{ data: PrintifyOrder[]; last_page: number }>('GET', `/shops/${shopId}/orders.json?limit=50&page=${page}`)
 
   sendToProduction = (shopId: number | string, id: string) =>
     this.request('POST', `/shops/${shopId}/orders/${id}/send_to_production.json`)

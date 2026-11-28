@@ -88,9 +88,10 @@ const fakePayload = (opts: ResolvedPrintifyOptions, docs: Record<string, Record<
     if (Array.isArray(w.and)) return w.and.every((x) => matches(doc, x))
     return Object.entries(w).every(([path, cond]) => {
       const value = path.split('.').reduce<unknown>((v, k) => (v as Record<string, unknown> | undefined)?.[k], doc)
-      const c = cond as { equals?: unknown; exists?: boolean; not_equals?: unknown }
+      const c = cond as { equals?: unknown; exists?: boolean; not_equals?: unknown; in?: unknown[] }
       if ('exists' in c) return (value != null) === c.exists
       if ('not_equals' in c) return value !== c.not_equals
+      if ('in' in c) return (c.in ?? []).includes(value)
       // Worst case: an adapter that drops an undefined constraint matches everything.
       if (c.equals === undefined) return true
       return value === c.equals
@@ -216,6 +217,15 @@ describe('webhook', () => {
         await signed(event, opts, settled.payload)
         expect(settled.writes).toHaveLength(0)
       }
+    })
+
+    it('is settled while a send is still under way, by the order Printify created', async () => {
+      const api = recorder(() => printifyOrder({ external_id: undefined, metadata: { shop_order_id: 'ord-1' } }))
+      const opts = resolved({ apiToken: TOKEN, shopId: '1', webhookSecret: SECRET, fetch: api.fetch })
+      const store = fakePayload(opts, { orders: [unknown({ fulfillment: { provider: 'printify', status: 'sending', sendingAt: new Date().toISOString() } })] })
+      await signed({ id: 'e11', type: 'order:created', resource: { id: 'pf-order-9', type: 'order' } }, opts, store.payload)
+      expect(store.writes).toHaveLength(1)
+      expect(store.writes[0]!.data.fulfillment).toMatchObject({ externalId: 'pf-order-9', status: 'on-hold' })
     })
 
     it('is settled only in its own store', async () => {

@@ -73,7 +73,7 @@ export default buildConfig({
       // publishHandshake: true,                                          // shop on the API sales channel
       // beforePrintifyWrite: ({ action, doc, req }) => { if (!isProduction) throw new Error('staging only reads Printify') },
       // access: { manage: ({ req, action }) => req.user?.roles?.includes('admin') === true }, // who may settle orders and push prices or visibility
-      // refuseLockedWrites: true,                                        // refuse writes to plugin-only fields instead of dropping them
+      // refuseLockedWrites: true,                                        // refuse writes to plugin-only fields instead of dropping them (off by default)
       // settle: { resend: true, resendAfterMinutes: 30 },                // allow resending unknown orders
       // allowUnguardedSends: true,                                       // send without transactions: read Database transactions first
       // currency: 'USD',                                                 // priceIn<currency> fields
@@ -115,7 +115,7 @@ That covers the REST, GraphQL and admin API, the Local API with or without `over
 host's own hooks, version restores and duplicates. Values sent there are dropped and the rest of
 the save goes through.
 
-To get a refusal instead, set `refuseLockedWrites: true`. An update that carries a different value
+To get a refusal instead, set `refuseLockedWrites: true`. It is off by default, so the values are dropped as described above. An update that carries a different value
 for one of these fields is then refused with a 409 and nothing is saved. A write that leaves the
 fields out, or sends them as stored, goes through. A version restore that would change them is
 refused too. Creates and duplicates are not refused: they start with these fields empty (or

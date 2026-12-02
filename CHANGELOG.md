@@ -4,9 +4,18 @@
 
 Breaking for hosts that push prices or visibility: set `access.manage` before upgrading (see below).
 
+### Breaking
+
+- **With no `access.manage`, price and visibility pushes now get a 403.** Before, a variant price edit or a publish or unpublish went to Printify with no check. Now it is refused, and nothing changes, unless `access.manage` answers exactly `true`. Hosts that set `pushPrices` or `pushVisibility` must set `access.manage`. A host whose `access.manage` was written only for settling must now also answer for `'price'` and `'visibility'`. Edits that push nothing, and the plugin's own writes (the sync, webhooks and sending a paid order), don't ask.
+
+### Changed
+
 - **`access.manage` now gates every path a person can reach that changes Printify,** not only settling. It is called with `{ req, user, action, id, doc, data, site }` before the plugin reads Printify or writes anything, for `action` `'settle'`, `'price'` (a variant price edit pushed to Printify) and `'visibility'` (a publish or unpublish pushed to Printify). Only an answer of exactly `true` allows it. A missing callback, an error, a rejected promise, a query or any other value is a 403 and changes nothing. `site` is what `tenant.resolve` answers, or null. Settling had this check already, now with `user`, `action` and `site` added to its arguments.
-- **With no `access.manage`, price and visibility edits that would be pushed are now refused (403).** Before, they went through. Hosts that set `pushPrices` or `pushVisibility` must set `access.manage`, and one written only for settling must also answer for `'price'` and `'visibility'`. Edits that push nothing, and the plugin's own writes (sync, webhooks, sending a paid order), don't ask.
+
+### Added
+
 - **New option `refuseLockedWrites`** (default off). When on, an update that carries a different value for a plugin-only field (an order's `fulfillment`, a product's or variant's `printify` link) is refused with a 409 and nothing is saved, instead of the value being dropped. Writes that leave the fields out or send them as stored go through. Version restores that would change them are refused. Creates and duplicates are not refused. Off, nothing changes: the stored values are kept and the rest of the save goes through.
+
 - Tested: 181 tests pass (19 new). Refusals for no callback, `false`, a query, the string `true`, `1`, an object, `undefined`, a thrown error and a rejected promise, for price, visibility and settle, each checking that Printify was not reached and nothing was written; the allowed cases; the arguments `user`, `action`, `doc` and `site`; a site that doesn't resolve; and the same refusals through REST on a real Payload with an in-memory MongoDB replica set. `refuseLockedWrites` on, off, partial and equal writes, and creates. Typecheck clean.
 - Not tested: a live Printify account, GraphQL, the admin UI in a browser, `refuseLockedWrites` through REST on a real database (field access drops those values before the hook sees them there), and the Postgres and SQLite adapters.
 

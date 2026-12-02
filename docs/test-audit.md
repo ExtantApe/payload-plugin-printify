@@ -2,6 +2,24 @@
 
 Newest first.
 
+## 2026-12-02: who may change things in Printify, and refusing locked writes
+
+Suite: 181 tests in 6 files. Printify is a fake `fetch`; real-database tests use the in-memory MongoDB replica set.
+
+| Promise | Tests |
+| --- | --- |
+| Settle, price pushes and visibility pushes are refused unless `access.manage` answers exactly `true`: no callback, `false`, a query, `'true'`, `1`, `{}`, `undefined`, an error and a rejected promise all refuse, before Printify is read or anything is written | `settle.test.ts` "settling: who may"; `plugin.test.ts` "access.manage on price and visibility pushes" (one test per answer, checking no Printify call, no read, `beforePrintifyWrite` not reached) |
+| `manage` is told the action, the user, the document or id and the site, and a site that fails to resolve refuses | `settle.test.ts` "tells the manage access…" and "refuses when manage wants a site…"; `plugin.test.ts` "allows both…" and "refuses when the site can't be resolved…" |
+| A non-manager's price edit and publish change over REST on a real Payload is a 403 with the price and status unchanged and no Printify call; an admin with no callback is refused; the admin with the callback gets through | `real-db.test.ts` "refuses a price edit and a publish change from someone manage says no to…" |
+| Edits that push nothing don't ask for manage | `plugin.test.ts` "leaves edits that push nothing alone…" |
+| `refuseLockedWrites` refuses a changed plugin-only field with a 409 and saves nothing; partial, equal and create writes pass; off keeps the old behavior | `plugin.test.ts` "refuseLockedWrites" |
+
+### Gaps skipped
+
+- `refuseLockedWrites` through REST on a real database: field access drops those values before the hook, so the refusal can't be reached there. The Local API and version restores can reach it, and the hook is tested directly.
+- Paid-order sends don't ask `access.manage` (they run unattended); `beforePrintifyWrite` stays their gate. Existing send tests cover them.
+- GraphQL and the admin UI in a browser, as before.
+
 ## 2026-11-28: security release (0.3.0)
 
 Suite: 162 tests in 6 files, run twice. Printify is always a fake `fetch`. "Real database" means `test/real-db.test.ts`: a real Payload with the official ecommerce and multi-tenant plugins on an in-memory MongoDB replica set.

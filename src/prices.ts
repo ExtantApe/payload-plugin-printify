@@ -1,5 +1,6 @@
 import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type CollectionSlug } from 'payload'
 
+import { mayManage, NOT_MANAGER } from './manage'
 import { clientOf, PrintifyError } from './client'
 import type { ResolvedPrintifyOptions } from './types'
 
@@ -23,6 +24,8 @@ export const pushVariantPriceHook =
     const variantId = originalDoc?.printify?.variantId as number | null | undefined
     if (variantId == null || typeof price !== 'number' || price === originalDoc?.[field]) return data
     if (!Number.isInteger(price) || price <= 0) throw new APIError('Printify prices are whole cents above zero.', 400)
+
+    if (!(await mayManage(opts, { req, action: 'price', doc: { ...originalDoc, ...data } }))) throw new APIError(`Price not changed: ${NOT_MANAGER}`, 403)
 
     const product = (await req.payload.findByID({
       collection: opts.collections.products as CollectionSlug,

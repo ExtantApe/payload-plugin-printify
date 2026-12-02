@@ -51,6 +51,7 @@ const resolve = (o: PrintifyPluginOptions): ResolvedPrintifyOptions => ({
   pushPrices: o.pushPrices ?? false,
   pushVisibility: o.pushVisibility ?? false,
   allowUnguardedSends: o.allowUnguardedSends === true,
+  refuseLockedWrites: o.refuseLockedWrites === true,
   currency: o.currency ?? 'USD',
   shippingMethod: o.shippingMethod ?? 1,
   webhookPath: o.webhookPath ?? '/printify/webhook',
@@ -76,13 +77,15 @@ export const printifyPlugin =
   (config) => {
     const opts = resolve(options)
     const { products, variants, orders } = opts.collections
+    const refuse = opts.refuseLockedWrites === true
     // The lock hooks run after the host's own beforeChange hooks, so what is saved is what they decide.
-    const lockProduct = lockGroup({ collection: products, field: 'printify', names: PRODUCT_LINK })
-    const lockVariant = lockGroup({ collection: variants, field: 'printify', names: VARIANT_LINK })
+    const lockProduct = lockGroup({ collection: products, field: 'printify', names: PRODUCT_LINK, refuse })
+    const lockVariant = lockGroup({ collection: variants, field: 'printify', names: VARIANT_LINK, refuse })
     const lockOrder = lockGroup({
       collection: orders,
       field: 'fulfillment',
       names: FULFILLMENT_FIELDS,
+      refuse,
       arrays: ['shipments'],
       onCreate: (from) => (from?.status === COPIED ? { status: COPIED } : {}),
       // Where the plugin sends inside transactions, an order update outside one (Local API with

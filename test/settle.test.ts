@@ -157,6 +157,11 @@ describe('settling: who may', () => {
       [{ access: { manage: (() => 'yes') as never } }, 'staff'], // truthy is not a yes
       [{ access: { manage: (() => 1) as never } }, 'staff'],
       [{ access: { manage: () => { throw new Error('roles service down') } } }, 'staff'], // an error is a no
+      [{ access: { manage: async () => { throw new Error('roles service down') } } }, 'staff'], // a rejected promise is a no
+      [{ access: { manage: () => false } }, 'staff'],
+      [{ access: { manage: (() => 'true') as never } }, 'staff'],
+      [{ access: { manage: (() => undefined) as never } }, 'staff'],
+      [{ access: { manage: (() => ({})) as never } }, 'staff'],
     ]
     for (const [options, role] of cases) {
       const s = store({ ...RESEND, ...options }, undefined, { printify: [inPrintify()] })
@@ -176,6 +181,26 @@ describe('settling: who may', () => {
     await settleUnknownOrder(s.payload, { order: 'ord-1', outcome: 'sent', printifyId: 'pf-order-7', req: s.req('staff') })
     expect(s.manageCalls).toEqual(['ord-1'])
     expect(s.updateCalls).toEqual(['ord-1'])
+  })
+
+  it('tells the manage access the action, the signed-in user, the order id and the site', async () => {
+    const seen: Record<string, unknown>[] = []
+    const s = store({ access: { manage: (args: unknown) => (seen.push(args as Record<string, unknown>), true) }, tenant: { resolve: async () => 'site-9' } }, [unknownOrder({ tenant: 'site-9' })], { printify: [inPrintify()] })
+    await settleUnknownOrder(s.payload, { order: 'ord-1', outcome: 'sent', printifyId: 'pf-order-7', req: s.req('staff') })
+    expect(seen).toHaveLength(1)
+    expect(seen[0]).toMatchObject({ action: 'settle', id: 'ord-1', site: 'site-9', user: { role: 'staff' }, data: { outcome: 'sent', printifyId: 'pf-order-7' } })
+  })
+
+  it('refuses when manage wants a site the store does not resolve to, and when resolving fails', async () => {
+    const manage = ({ site }: { site: unknown }) => site === 'site-1'
+    for (const resolve of [async () => 'site-2', async () => null, async () => { throw new Error('db down') }]) {
+      const s = store({ access: { manage: manage as never }, tenant: { resolve } }, [unknownOrder({ tenant: 'site-1' })], { printify: [inPrintify()] })
+      const error = await refusal(settleUnknownOrder(s.payload, { order: 'ord-1', outcome: 'sent', printifyId: 'pf-order-7', req: s.req('staff') }))
+      expect(error!.status).toBe(403)
+      expect(s.writes).toHaveLength(0)
+      expect(s.requests).toHaveLength(0)
+      expect(s.order().fulfillment.status).toBe('unknown')
+    }
   })
 
   it('refuses unless the orders collection’s update access allows this order, before reading Printify or writing', async () => {

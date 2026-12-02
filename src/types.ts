@@ -1,4 +1,15 @@
-import type { Access, Payload, PayloadRequest } from 'payload'
+import type { Payload, PayloadRequest } from 'payload'
+
+export type ManageAction = 'settle' | 'price' | 'visibility'
+export type ManageArgs = {
+  req: PayloadRequest
+  user: PayloadRequest['user']
+  action: ManageAction
+  id?: number | string
+  doc?: Record<string, unknown>
+  data?: Record<string, unknown>
+  site: number | string | null
+}
 
 export type PrintifyPluginOptions = {
   /** Turn the integration off without removing the plugin (fields stay). Default: on when apiToken and shopId are set. */
@@ -53,13 +64,25 @@ export type PrintifyPluginOptions = {
    */
   beforePrintifyWrite?: (args: { action: 'order' | 'price' | 'visibility'; doc: Record<string, unknown>; req: PayloadRequest }) => void | Promise<void>
   /**
-   * Who may do staff actions, such as settling an order whose Printify create had an unclear
-   * outcome (`settleUnknownOrder`). A plain Payload access function, called with `{ req, id, data }`,
-   * but only a result of exactly `true` passes: a query, a truthy value or an error is a no.
-   * Default: nobody, so set it (for example `({ req }) => req.user?.roles?.includes('admin') === true`).
+   * Who may change anything in Printify or settle an order, on every path a person can reach: settling
+   * an order whose Printify create had an unclear outcome (`settleUnknownOrder` and its endpoint), a
+   * variant price edit that is pushed to Printify, and a publish or unpublish that is pushed to Printify.
+   * Called with `{ req, user, action, id, doc, data, site }` before the plugin reads Printify or
+   * writes anything. Only a result of exactly `true` passes: a missing callback, a query, a truthy
+   * value, a rejected promise or an error is a no, and nothing changes. There is no default that allows.
+   * `action` is `'settle'`, `'price'` or `'visibility'`. `doc` is the variant or product as it would be
+   * saved (not given for `'settle'`; use `id`). `site` is what `tenant.resolve` answers, or null.
    * Settling also needs the orders collection's own `update` access for that order (see the README).
+   * Writes the plugin makes itself (the sync, webhooks, sending a paid order) don't call it.
    */
-  access?: { manage?: Access }
+  access?: { manage?: (args: ManageArgs) => unknown }
+  /**
+   * Refuse, instead of silently keeping, a write that tries to change a field only the plugin
+   * writes (an order's `fulfillment`, a product's or variant's `printify` link). The write is refused
+   * with a 409 and nothing is saved. Default false: such a write is saved with those fields as they
+   * were stored. Version restores that would change them are refused too when this is on.
+   */
+  refuseLockedWrites?: boolean
   /**
    * Send and settle orders without the database transaction the plugin otherwise requires. Default
    * false: the plugin sends or settles only inside a MongoDB transaction (a replica set, with

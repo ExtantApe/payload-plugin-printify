@@ -10,6 +10,18 @@ import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from '../src/type
 import { webhookEndpoint } from '../src/webhook'
 import { fakeTransactions } from './tx'
 
+const NOT_YES: [string, unknown][] = [
+  ['no callback', undefined],
+  ['false', () => false],
+  ['a query', () => ({ tenant: { equals: 't1' } })],
+  ['the string true', () => 'true'],
+  ['1', () => 1],
+  ['an object', () => ({})],
+  ['undefined', () => undefined],
+  ['an error', () => { throw new Error('roles service down') }],
+  ['a rejected promise', async () => { throw new Error('roles service down') }],
+]
+
 /** Shaped like GET /v1/shops/{shop_id}/products/{id}.json. */
 const tee = (overrides: Partial<PrintifyProduct> = {}): PrintifyProduct => ({
   id: 'pf-1',
@@ -40,7 +52,7 @@ const collections = ['products', 'variants', 'variantTypes', 'variantOptions', '
   fields: slug === 'products' ? [{ name: 'title', type: 'text' as const }] : [],
 }))
 const configure = (options: PrintifyPluginOptions) =>
-  printifyPlugin(options)({ collections, endpoints: [] } as unknown as Config) as Config & { custom: { printify: ResolvedPrintifyOptions } }
+  printifyPlugin({ access: { manage: () => true }, ...options })({ collections, endpoints: [] } as unknown as Config) as Config & { custom: { printify: ResolvedPrintifyOptions } }
 
 /** Fake Printify API: GET returns the product, PUT records the body. */
 const fakePrintify = (product: PrintifyProduct) => {
@@ -243,5 +255,115 @@ describe('visibility push', () => {
     const locked = calls(tee({ is_locked: true }))
     await expect(run({ fetch: locked.fetch }, 'draft')).rejects.toThrow(/publishing/)
     expect(fake.posts.length + locked.posts.length).toBe(0)
+  })
+})
+
+describe('access.manage on price and visibility pushes', () => {
+  const variant = { id: 'v2', product: 'p1', priceInUSD: 2500, printify: { variantId: 1002 } }
+  const product = { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } }
+  const reads: string[] = []
+  const req = {
+    user: { id: 'u1', role: 'staff' },
+    payload: { findByID: async () => (reads.push('findByID'), { id: 'p1', printify: { productId: 'pf-1' } }) },
+  } as unknown as PayloadRequest
+  const price = (options: Partial<PrintifyPluginOptions>) =>
+    pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, access: undefined, ...options }).custom.printify)({
+      data: { priceInUSD: 2300 },
+      originalDoc: variant,
+      operation: 'update',
+      req,
+      context: {},
+    } as never)
+  const visibility = (options: Partial<PrintifyPluginOptions>) =>
+    pushVisibilityHook(configure({ apiToken: 't', shopId: '123', pushVisibility: true, access: undefined, ...options }).custom.printify)({
+      data: { _status: 'draft' },
+      originalDoc: product,
+      operation: 'update',
+      req: { ...req, query: {} } as PayloadRequest,
+      context: {},
+    } as never)
+  const fakeAll = () => {
+    const sent: string[] = []
+    const fetch = (async (url: string, init?: RequestInit) => {
+      sent.push(`${init?.method ?? 'GET'} ${url}`)
+      return new Response(JSON.stringify(tee()), { status: 200 })
+    }) as typeof globalThis.fetch
+    return { sent, fetch }
+  }
+
+  for (const [name, manage] of NOT_YES) {
+    it(`refuses a price edit and a publish change when manage answers ${name}, before reading or writing anything`, async () => {
+      const fake = fakeAll()
+      let guarded = 0
+      const options = { fetch: fake.fetch, beforePrintifyWrite: () => void guarded++, access: manage ? { manage: manage as never } : undefined }
+      reads.length = 0
+      await expect(price(options)).rejects.toMatchObject({ status: 403, message: expect.stringMatching(/can’t manage Printify/) })
+      await expect(visibility(options)).rejects.toMatchObject({ status: 403, message: expect.stringMatching(/can’t manage Printify/) })
+      expect(fake.sent).toEqual([]) // Printify never reached
+      expect(reads).toEqual([]) // nothing read for the refused price edit
+      expect(guarded).toBe(0) // beforePrintifyWrite not reached
+    })
+  }
+
+  it('allows both when manage answers exactly true, and tells it who, what and which site', async () => {
+    const fake = fakeAll()
+    const seen: Record<string, unknown>[] = []
+    const manage = (args: Record<string, unknown>) => (seen.push(args), true)
+    const tenant = { resolve: async () => 'site-9' }
+    await expect(price({ fetch: fake.fetch, access: { manage }, tenant })).resolves.toEqual({ priceInUSD: 2300 })
+    await expect(visibility({ fetch: fake.fetch, access: { manage }, tenant })).resolves.toEqual({ _status: 'draft' })
+    expect(fake.sent.some((s) => s.startsWith('PUT '))).toBe(true)
+    expect(fake.sent.some((s) => s.includes('/unpublish.json'))).toBe(true)
+    expect(seen.map((a) => [a.action, (a.user as { id: string }).id, a.site])).toEqual([
+      ['price', 'u1', 'site-9'],
+      ['visibility', 'u1', 'site-9'],
+    ])
+    expect(seen[0]!.doc).toMatchObject({ id: 'v2', priceInUSD: 2300 })
+    expect(seen[1]!.doc).toMatchObject({ id: 'p1', _status: 'draft' })
+  })
+
+  it('refuses when the site can’t be resolved and manage was not told one it accepts', async () => {
+    const fake = fakeAll()
+    const manage = ({ site }: { site: unknown }) => site === 'site-9'
+    await expect(price({ fetch: fake.fetch, access: { manage }, tenant: { resolve: async () => { throw new Error('db down') } } })).rejects.toMatchObject({ status: 403 })
+    await expect(price({ fetch: fake.fetch, access: { manage }, tenant: { resolve: async () => 'other' } })).rejects.toMatchObject({ status: 403 })
+    expect(fake.sent).toEqual([])
+  })
+
+  it('leaves edits that push nothing alone, with no manage access at all', async () => {
+    const fake = fakeAll()
+    await expect(price({ fetch: fake.fetch, pushPrices: false })).resolves.toBeDefined()
+    await expect(visibility({ fetch: fake.fetch, pushVisibility: false })).resolves.toBeDefined()
+    expect(fake.sent).toEqual([])
+  })
+})
+
+describe('refuseLockedWrites', () => {
+  const lockOf = (options: PrintifyPluginOptions, slug: string) => configure(options).collections!.find((c) => c.slug === slug)!.hooks!.beforeChange![0]!
+  const originalDoc = { id: 'ord-1', fulfillment: { status: 'unknown', externalId: null, shipments: [] } }
+  const call = (options: PrintifyPluginOptions, data: Record<string, unknown>, operation = 'update', context: Record<string, unknown> = {}) =>
+    (lockOf(options, 'orders') as (a: unknown) => Promise<Record<string, any>>)({ data, originalDoc, operation, context, req: { payload: {} } }) // eslint-disable-line @typescript-eslint/no-explicit-any
+
+  it('keeps the stored values by default and says so in the docs, saving the rest', async () => {
+    const out = await call({}, { note: 'x', fulfillment: { status: 'submitted' } })
+    expect(out.note).toBe('x')
+    expect(out.fulfillment.status).toBe('unknown')
+  })
+
+  it('refuses a write that changes a plugin-only field, with a 409 and nothing saved', async () => {
+    await expect(call({ refuseLockedWrites: true }, { note: 'x', fulfillment: { status: 'submitted' } })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/only by the Printify plugin/) })
+    await expect(call({ refuseLockedWrites: true }, { fulfillment: { externalId: 'pf-1' } })).rejects.toMatchObject({ status: 409 })
+    await expect(call({ refuseLockedWrites: true }, { fulfillment: { shipments: [{ number: '1Z' }] } })).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('lets through a write that leaves the fields out or sends them as stored', async () => {
+    const options = { refuseLockedWrites: true }
+    expect((await call(options, { note: 'x' })).note).toBe('x')
+    expect((await call(options, { note: 'x', fulfillment: {} })).note).toBe('x')
+    expect((await call(options, { fulfillment: { status: 'unknown', externalId: null } })).fulfillment.status).toBe('unknown')
+  })
+
+  it('does not refuse creates, which start empty either way', async () => {
+    expect((await call({ refuseLockedWrites: true }, { fulfillment: { status: 'submitted' } }, 'create')).fulfillment.status).toBeNull()
   })
 })

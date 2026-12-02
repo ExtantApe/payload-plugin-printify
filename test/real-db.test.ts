@@ -1010,7 +1010,8 @@ describe('the Printify fields are kept on every write but the plugin’s own, on
     const own = await stocked(cat, null, product('pf-cat-own', 5005, 'Catalog Own'))
     cat.printify.state.products.set('pf-cat-own', { ...product('pf-cat-own', 5005, 'Catalog Own'), is_locked: false })
     cat.printify.state.products.set('pf-foreign', { ...product('pf-foreign', 5005, 'Not ours'), is_locked: false })
-    const saved = { prices: cat.opts.pushPrices, visibility: cat.opts.pushVisibility }
+    const saved = { prices: cat.opts.pushPrices, visibility: cat.opts.pushVisibility, access: cat.opts.access }
+    cat.opts.access = { manage: () => true }
     cat.opts.pushPrices = true
     cat.opts.pushVisibility = true
     try {
@@ -1028,6 +1029,39 @@ describe('the Printify fields are kept on every write but the plugin’s own, on
     } finally {
       cat.opts.pushPrices = saved.prices
       cat.opts.pushVisibility = saved.visibility
+      cat.opts.access = saved.access
+    }
+  })
+
+  it('refuses a price edit and a publish change from someone manage says no to, and writes nothing', async () => {
+    const own = await stocked(cat, null, product('pf-cat-nomanage', 5007, 'Catalog No Manage'))
+    cat.printify.state.products.set('pf-cat-nomanage', { ...product('pf-cat-nomanage', 5007, 'Catalog No Manage'), is_locked: false })
+    const saved = { prices: cat.opts.pushPrices, visibility: cat.opts.pushVisibility, access: cat.opts.access }
+    cat.opts.pushPrices = true
+    cat.opts.pushVisibility = true
+    try {
+      const priceBefore = (await variantDoc(cat, own.variant)).priceInUSD
+      const before = cat.printify.calls.length
+      const price = await rest(cat, `/variants/${own.variant}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ priceInUSD: 1900 }) })
+      const hide = await rest(cat, `/products/${own.product}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ _status: 'draft' }) })
+      expect([price.status, hide.status]).toEqual([403, 403])
+      expect(JSON.stringify([price.body, hide.body])).toMatch(/can’t manage Printify/)
+      expect(cat.printify.calls.length).toBe(before) // Printify was not reached
+      expect((await variantDoc(cat, own.variant)).priceInUSD).toBe(priceBefore)
+      expect((await productDoc(cat, own.product))._status).toBe('published')
+      // With no manage access at all, the same edit by an admin is refused too.
+      cat.opts.access = undefined
+      expect((await rest(cat, `/variants/${own.variant}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ priceInUSD: 1900 }) })).status).toBe(403)
+      expect(cat.printify.calls.length).toBe(before)
+      expect((await variantDoc(cat, own.variant)).priceInUSD).toBe(priceBefore)
+      // The admin, whom manage says yes to, gets through.
+      cat.opts.access = saved.access
+      expect((await rest(cat, `/variants/${own.variant}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ priceInUSD: 1900 }) })).status).toBe(200)
+      expect((await variantDoc(cat, own.variant)).priceInUSD).toBe(1900)
+    } finally {
+      cat.opts.pushPrices = saved.prices
+      cat.opts.pushVisibility = saved.visibility
+      cat.opts.access = saved.access
     }
   })
 

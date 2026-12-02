@@ -72,7 +72,8 @@ export default buildConfig({
       // pushVisibility: true,
       // publishHandshake: true,                                          // shop on the API sales channel
       // beforePrintifyWrite: ({ action, doc, req }) => { if (!isProduction) throw new Error('staging only reads Printify') },
-      // access: { manage: ({ req }) => req.user?.roles?.includes('admin') === true }, // who may settle orders
+      // access: { manage: ({ req, action }) => req.user?.roles?.includes('admin') === true }, // who may settle orders and push prices or visibility
+      // refuseLockedWrites: true,                                        // refuse writes to plugin-only fields instead of dropping them
       // settle: { resend: true, resendAfterMinutes: 30 },                // allow resending unknown orders
       // allowUnguardedSends: true,                                       // send without transactions: read Database transactions first
       // currency: 'USD',                                                 // priceIn<currency> fields
@@ -113,6 +114,12 @@ and settling, the product and variant links by the sync. Every other write keeps
 That covers the REST, GraphQL and admin API, the Local API with or without `overrideAccess`, a
 host's own hooks, version restores and duplicates. Values sent there are dropped and the rest of
 the save goes through.
+
+To get a refusal instead, set `refuseLockedWrites: true`. An update that carries a different value
+for one of these fields is then refused with a 409 and nothing is saved. A write that leaves the
+fields out, or sends them as stored, goes through. A version restore that would change them is
+refused too. Creates and duplicates are not refused: they start with these fields empty (or
+`copied`), as before.
 
 - **Seed and import code can't set them.** To link a product to Printify, sync it
   (`syncPrintifyShop`, `syncPrintifyProduct` or a Printify product webhook). To change an order's
@@ -247,6 +254,31 @@ Staging and production usually read the same Printify shop. Pass `beforePrintify
 throw outside production: orders are then marked `held` and price and visibility edits are refused, while
 product sync (read-only on Printify) keeps working everywhere.
 
+## Who may change things in Printify
+
+`access.manage` gates every path where a person's request makes the plugin change Printify or an
+order's Printify state. It is asked before the plugin reads Printify or writes anything, and
+anything but exactly `true` refuses with a 403 and changes nothing:
+
+| `action` | Path | What `doc` holds |
+|---|---|---|
+| `price` | a variant's price edited in the admin, REST or the Local API, when `pushPrices` is on | the variant as it would be saved |
+| `visibility` | a product published or unpublished the same ways, when `pushVisibility` is on | the product as it would be saved |
+| `settle` | `settleUnknownOrder` and `POST /api/printify/orders/:id/settle` | not given; use `id` and `data` |
+
+There is no default that allows. **With no `access.manage`, price and visibility pushes are
+refused, and so is settling.** Edits that push nothing (pushes off, an unchanged price, a draft
+save) don't ask. The plugin's own writes (the sync, webhooks and sending a paid order) don't ask
+either: sending is gated by `beforePrintifyWrite`, which still runs for price and visibility
+pushes after `access.manage` says yes.
+
+```ts
+access: {
+  manage: async ({ req, user, action, site }) =>
+    action === 'settle' ? canSettle(user, site) : canEditCatalog(user, site),
+}
+```
+
 ## Orders with an unknown outcome
 
 When creating a Printify order fails with a server error, a timeout or a dropped connection,
@@ -289,9 +321,11 @@ off here, resending off, the wait not over, or the Printify order belongs to ano
 
 What a host must set up:
 
-- **`access.manage`**: only people it answers exactly `true` for may settle. It is called with
-  `{ req, id, data }`. A query, any other truthy value or an error is a no. With no
-  `access.manage`, nobody can.
+- **`access.manage`**: only requests it answers exactly `true` for may settle. It is called with
+  `{ req, user, action: 'settle', id, data, site }`, where `site` is what `tenant.resolve` answers
+  (null without one, or when it fails). A query, any other truthy value, a rejected promise or an
+  error is a no. With no `access.manage`, nobody can. The same callback is asked on every other
+  path a person can reach that changes Printify (next section).
 - **The orders collection's `update` access** must also allow that person that order. Settling
   calls it with the order id. `true` passes. A query passes when the order matches it, so a
   multi-tenant host's per-store admins can settle only their own store's orders. Anything else,

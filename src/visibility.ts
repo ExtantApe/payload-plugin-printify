@@ -1,5 +1,6 @@
 import { APIError, type CollectionBeforeChangeHook } from 'payload'
 
+import { mayManage, NOT_MANAGER } from './manage'
 import { clientOf, PrintifyError } from './client'
 import type { ResolvedPrintifyOptions } from './types'
 
@@ -24,6 +25,7 @@ export const pushVisibilityHook =
     const was = originalDoc?._status === 'published'
     if ((next === 'published') === was) return data
 
+    if (!(await mayManage(opts, { req, action: 'visibility', doc: { ...originalDoc, ...data } }))) throw new APIError(`Not changed: ${NOT_MANAGER}`, 403)
     try {
       await opts.beforePrintifyWrite?.({ action: 'visibility', doc: { ...originalDoc, ...data }, req })
     } catch (error) {

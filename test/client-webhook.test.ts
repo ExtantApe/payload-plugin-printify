@@ -13,7 +13,7 @@ const TOKEN = 'fake-printify-token-abc123'
 const SECRET = 'fake-webhook-secret'
 const collections = ['products', 'variants', 'variantTypes', 'variantOptions', 'orders'].map((slug) => ({ slug, fields: [] }))
 const resolved = (options: PrintifyPluginOptions) =>
-  (printifyPlugin(options)({ collections, endpoints: [] } as unknown as Config) as Config & { custom: { printify: ResolvedPrintifyOptions } }).custom.printify
+  (printifyPlugin({ access: { manage: () => true }, ...options })({ collections, endpoints: [] } as unknown as Config) as Config & { custom: { printify: ResolvedPrintifyOptions } }).custom.printify
 
 type Call = { method: string; url: string; auth: string | null; body?: string }
 const recorder = (respond: (c: Call, n: number) => Response) => {

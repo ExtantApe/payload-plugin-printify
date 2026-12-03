@@ -141,6 +141,53 @@ describe('config', () => {
     expect(configure({}).custom.printify.enabled).toBe(false)
   })
 
+  describe('an option of the wrong kind refuses to start', () => {
+    // A made-up value that must never show up in an error.
+    const SECRET = 'made-up-value-7f3a91'
+    const start = (options: Record<string, unknown>) => () => printifyPlugin({ apiToken: 't', shopId: '1', ...options } as never)
+    const bad: [option: string, kind: string, options: Record<string, unknown>][] = [
+      ['refuseLockedWrites', 'a string', { refuseLockedWrites: SECRET }],
+      ['refuseLockedWrites', 'a number', { refuseLockedWrites: 1 }],
+      ['refuseLockedWrites', 'a number', { refuseLockedWrites: 0 }],
+      ['refuseLockedWrites', 'an object', { refuseLockedWrites: { on: SECRET } }],
+      ['refuseLockedWrites', 'an array', { refuseLockedWrites: [SECRET] }],
+      ['refuseLockedWrites', 'null', { refuseLockedWrites: null }],
+      ['refuseLockedWrites', 'a function', { refuseLockedWrites: () => true }],
+      ['access.manage', 'a string', { access: { manage: SECRET } }],
+      ['access.manage', 'a boolean', { access: { manage: true } }],
+      ['access.manage', 'a number', { access: { manage: 1 } }],
+      ['access.manage', 'an object', { access: { manage: { role: SECRET } } }],
+      ['access.manage', 'an array', { access: { manage: [SECRET] } }],
+      ['access.manage', 'null', { access: { manage: null } }],
+      ['access', 'a function', { access: () => true }],
+      ['access', 'a string', { access: SECRET }],
+      ['access', 'a boolean', { access: true }],
+      ['access', 'a number', { access: 1 }],
+      ['access', 'an array', { access: [SECRET] }],
+      ['access', 'null', { access: null }],
+    ]
+    for (const [option, kind, options] of bad) {
+      it(`refuses ${option} set to ${kind}, naming the option and the kind and never the value`, () => {
+        let message = ''
+        try {
+          start(options)()
+        } catch (error) {
+          message = (error as Error).message
+        }
+        expect(message).toContain(`the ${option} option must be`)
+        expect(message).toContain(`it is ${kind}.`)
+        expect(message).not.toContain(SECRET)
+      })
+    }
+
+    it('starts with each option left out, undefined or of the right kind', () => {
+      for (const options of [{}, { refuseLockedWrites: undefined }, { refuseLockedWrites: true }, { refuseLockedWrites: false }, { access: undefined }, { access: {} }, { access: { manage: undefined } }, { access: { manage: () => true } }])
+        expect(start(options)).not.toThrow()
+      expect(configure({ refuseLockedWrites: true }).custom.printify.refuseLockedWrites).toBe(true)
+      expect(configure({ refuseLockedWrites: false }).custom.printify.refuseLockedWrites).toBe(false)
+    })
+  })
+
   it('refuses an order update outside a live transaction while it can send inside one', async () => {
     const lockOf = (options: PrintifyPluginOptions) => configure(options).collections!.find((c) => c.slug === 'orders')!.hooks!.beforeChange![0]!
     const call = (options: PrintifyPluginOptions, operation: string, req: unknown) =>
@@ -567,11 +614,12 @@ describe('access.manage on price and visibility pushes', () => {
   })
 
   describe('a site that does not resolve', () => {
-    const lenient = ({ site }: { site: unknown }) => site == null || site === 'site-9' // a host written to allow when there is no site
+    const lenient = ({ site }: { site: unknown }) => site == null || site === '' || site === 'site-9' // a host written to allow when there is no site
     for (const [name, resolve] of [
       ['throws', async () => { throw new Error('db down') }],
       ['returns null', async () => null],
       ['returns undefined', async () => undefined],
+      ['returns an empty string', async () => ''],
     ] as const) {
       it(`refuses with a 403 when tenant.resolve ${name}, before manage is asked, even for a host that allows a missing site`, async () => {
         const fake = fakeAll()

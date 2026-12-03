@@ -139,6 +139,25 @@ Suite: 200 tests in 6 files. Printify is a fake `fetch`; real-database tests use
 - `tenant.resolve` answering a wrong but non-empty site is the host's own decision; `manage` is asked with it.
 - GraphQL and the admin UI in a browser, as before.
 
+## 2026-12-02: options of the wrong kind, and an empty site
+
+Later the same day as the entry above. Suite: 221 tests in 6 files.
+
+| Promise | Tests |
+| --- | --- |
+| `printifyPlugin` throws on a `refuseLockedWrites` that is not `true` or `false`, an `access` that is not an object and an `access.manage` that is not a function, naming the option and the kind of value and never the value | `plugin.test.ts` "an option of the wrong kind refuses to start" (19 tests: a string, numbers, an object, an array, `null` and a function for `refuseLockedWrites`; a string, a boolean, a number, an object, an array and `null` for `access.manage`; a function, a string, a boolean, a number, an array and `null` for `access`; each checks the option name, the kind, and that a made-up value in the option is not in the message) |
+| Left out, `undefined` or the right kind starts, and `true` and `false` are kept as given | `plugin.test.ts` "starts with each option left out, undefined or of the right kind" |
+| A `tenant.resolve` that answers an empty string refuses before `manage` is asked, even for a host that allows an empty site | `plugin.test.ts` "a site that does not resolve" (new case "returns an empty string", price and visibility, nothing read or sent); `settle.test.ts` "refuses a site that throws or resolves to nothing (null, undefined or an empty string)…" (settle, nothing read or written, the order still unknown) |
+
+### Tidy
+
+- Internal tracking ids are gone from `CHANGELOG.md` (the 0.2.4 entry) and from a group name in `test/real-db.test.ts`. A search of every tracked file found no others.
+
+### Gaps skipped
+
+- Other options of the wrong kind (`pushPrices: 'yes'`, `allowUnguardedSends: 1`). `allowUnguardedSends` is read with `=== true`, so a wrong kind keeps the safe setting. The others are not safety settings.
+- A real Payload start with a bad option: the check runs when `printifyPlugin(...)` is called, before Payload is involved.
+
 ## 2026-12-02: who may change things in Printify, and refusing locked writes
 
 Suite: 181 tests in 6 files. Printify is a fake `fetch`; real-database tests use the in-memory MongoDB replica set.

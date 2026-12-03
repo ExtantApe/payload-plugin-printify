@@ -107,6 +107,9 @@ export async function askBeforeWrite(req: PayloadRequest, what: string, ask: () 
 /** Whether the adapter gives each record of a bulk update its own transaction. */
 export const perRecordBulk = (payload: Payload): boolean => (payload.db as unknown as { bulkOperationsSingleTransaction?: unknown }).bulkOperationsSingleTransaction === true
 
+// Bulk updates that would push are refused before they start (see bulk.ts) unless the host set
+// `allowUnguardedSends`. What follows is for the ones that run then.
+//
 // The transactions of bulk updates that save all their records together, per database. Payload
 // reports an error a hook throws for one record of such an update and still commits that record
 // with the rest. Counted, since a bulk update can run another inside it on the same transaction.

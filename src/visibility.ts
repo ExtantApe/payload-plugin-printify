@@ -1,5 +1,6 @@
 import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type PayloadRequest } from 'payload'
 
+import { refuseInBulk } from './bulk'
 import { clientOf } from './client'
 import { askBeforeWrite, inTransaction, pushes, pushRefusal, take } from './guard'
 import { mayManage, NOT_MANAGER } from './manage'
@@ -58,6 +59,8 @@ export const pushVisibilityHook =
     if (next === 'draft' && (draft === 'true' || draft === true)) return data
     const was = originalDoc?._status === 'published'
     if ((next === 'published') === was) return data
+    // One of a bulk update's records, which the check before the update didn't see would push.
+    refuseInBulk('visibility', req, opts.collections.products)
 
     if (!(await mayManage(opts, { req, action: 'visibility', id: originalDoc?.id, doc: originalDoc, data }))) throw new APIError(`Not changed: ${NOT_MANAGER}`, 403)
     await askBeforeWrite(req, next === 'published' ? 'Not published' : 'Not unpublished', () => opts.beforePrintifyWrite?.({ action: 'visibility', doc: originalDoc, data, req }))
@@ -75,8 +78,8 @@ export const pushVisibilityHook =
  * products afterChange (pushVisibility): sends the publish or unpublish `pushVisibilityHook`
  * allowed, now that Payload has checked and saved the product inside the transaction. If Printify
  * refuses (blocked, locked while publishing, API error) this throws. Payload then rolls the save
- * back, except for a record of a bulk update that saves its records together: that one is kept,
- * and the error says so (see `pushRefusal`).
+ * back, except for a record of a bulk update that saves its records together (one runs only under
+ * `allowUnguardedSends`): that one is kept, and the error says so (see `pushRefusal`).
  */
 export const pushSavedVisibilityHook =
   (opts: ResolvedPrintifyOptions): CollectionAfterChangeHook =>

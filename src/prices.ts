@@ -1,5 +1,6 @@
 import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type CollectionSlug, type PayloadRequest } from 'payload'
 
+import { refuseInBulk } from './bulk'
 import { clientOf } from './client'
 import { askBeforeWrite, inTransaction, pushes, pushRefusal, take } from './guard'
 import { mayManage, NOT_MANAGER } from './manage'
@@ -87,6 +88,8 @@ export const pushVariantPriceHook =
     const price = data[field]
     const variantId = originalDoc?.printify?.variantId as number | null | undefined
     if (variantId == null || typeof price !== 'number' || price === originalDoc?.[field]) return data
+    // One of a bulk update's records, which the check before the update didn't see would push.
+    refuseInBulk('price', req, opts.collections.variants)
     if (!Number.isInteger(price) || price <= 0) throw new APIError(WHOLE_CENTS, 400)
 
     if (!(await mayManage(opts, { req, action: 'price', id: originalDoc?.id, doc: originalDoc, data }))) throw new APIError(`Price not changed: ${NOT_MANAGER}`, 403)
@@ -121,8 +124,8 @@ export const pushVariantPriceHook =
  * variants afterChange (pushPrices): sends the price `pushVariantPriceHook` allowed, now that
  * Payload has checked and saved the variant inside the transaction. If Printify refuses (blocked,
  * product locked while publishing, API error) this throws. Payload then rolls the save back, except
- * for a record of a bulk update that saves its records together: that one is kept, and the error
- * says so (see `pushRefusal`). It sends the price that was saved. Runs last of the plugin's hooks.
+ * for a record of a bulk update that saves its records together (one runs only under
+ * `allowUnguardedSends`): that one is kept, and the error says so (see `pushRefusal`). It sends the price that was saved. Runs last of the plugin's hooks.
  */
 export const pushSavedPriceHook =
   (opts: ResolvedPrintifyOptions): CollectionAfterChangeHook =>

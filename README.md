@@ -14,12 +14,15 @@ Connects a [Printify](https://printify.com) shop to a store built with Payload's
   inside the same database transaction. If Printify refuses (product locked while publishing,
   API error) the save is rolled back, and an edit Payload refuses sends nothing, so the two
   agree. When two price edits for one Printify product overlap, the later one is refused with
-  a 409 before it sends anything, and can be tried again. Needs database transactions (see
+  a 409 before it sends anything, and can be tried again. Prices are edited one variant at a
+  time: a bulk edit that would push a price is refused. Needs database transactions (see
   [Database transactions](#database-transactions), which also lists what is left uncovered).
 - **Visibility, both ways.** Hidden Printify products are imported as drafts; visible ones are
   published. With `pushVisibility: true`, Publish/Unpublish on a synced product in Payload also
   publishes/unpublishes it in Printify, after Payload has checked and saved the change and
   before the transaction commits (rolled back if Printify refuses). "Save draft" does not.
+  Products are published and unpublished one at a time: a bulk publish or unpublish that would
+  reach Printify is refused.
 - **Orders → Printify.** When an order becomes paid (`status: processing`), its Printify items are
   sent as a Printify order (`external_id` = your order id). Orders wait in Printify for approval
   unless `sendToProduction: true`. The order is sent once and never retried. Before the create goes
@@ -81,7 +84,6 @@ export default buildConfig({
       // refuseLockedWrites: true,                                        // refuse writes to plugin-only fields instead of dropping them (off by default)
       // settle: { resend: true, resendAfterMinutes: 30 },                // allow resending unknown orders
       // allowUnguardedSends: true,                                       // send without transactions: read Database transactions first
-      // warnings: { bulkTransaction: false },                            // turn off the start-up warning about bulk updates: read Database transactions first
       // currency: 'USD',                                                 // priceIn<currency> fields
       // tenant: { field: 'tenant', resolve: async (payload) => tenantId }, // multi-tenant stores
       // collections: { products: 'products', orders: 'orders', sends: 'printify-sends' }, // custom slugs
@@ -201,25 +203,35 @@ steps run in this order:
    edit gets a fixed message and the error itself goes to the server log.
 4. The transaction commits.
 
-That holds for an edit of one variant. A bulk update (an update by query, or the admin's Edit
-many) can keep a variant whose price Printify refused: Payload saves the new price, Printify
-holds the old one, and the error for that variant says so. On MongoDB,
-`bulkOperationsSingleTransaction: true` on the adapter makes a refused variant roll back. The
-list of what is left uncovered, below, has the details.
+That holds for an edit of one variant. **Bulk price edits are refused.** An update by query
+(REST `PATCH /api/variants?where=...`, the Local API's `update` with `where`, or the admin's
+Edit many) that would change the price of a synced variant gets a 400 before Payload saves any
+record and before anything is sent to Printify. The message says to edit one variant at a time
+and names the route, `PATCH /api/variants/{id}`. Payload saves a bulk update's records together
+and keeps a record whose hook failed, so a variant Printify refused would have stayed saved with
+a price Printify doesn't hold. An edit of one variant is rolled back.
 
 **Visibility pushes** (`pushVisibility`) run the same way inside a transaction: the publish or
 unpublish takes the product, Payload checks and saves it, then Printify is told, then the
 transaction commits. A publish Payload refuses (an empty required field) sends nothing. A publish
 or unpublish that overlaps another one, or a price edit of one of the product's variants, gets a
 409 before it sends anything, and so does a price edit that overlaps a publish or unpublish.
-Visibility pushes still work without a transaction, with the gaps listed below. A bulk update can
-keep a product whose publish or unpublish Printify refused, as it can a price: Payload saves the
-new status, Printify keeps the old visibility, and the error for that product says so. On
-MongoDB, `bulkOperationsSingleTransaction: true` on the adapter makes a refused product roll back.
+Visibility pushes still work without a transaction, with the gaps listed below. **Bulk publishes
+and unpublishes are refused** as bulk price edits are: an update by query (the admin's Publish
+many and Unpublish many included) that would publish or unpublish a synced product gets a 400
+with nothing saved and nothing sent. The message names `PATCH /api/products/{id}`.
+
+A bulk update that can't push still goes through. The plugin looks at what the update sets and
+runs one query for the records it names, reading them as the caller may. A bulk update passes
+when it sets no price and no status, or when no record it matches is linked to Printify with a
+different price or status. So Edit many that renames published products and saves them as
+published works, and so does a bulk edit of variants that aren't linked to Printify. If a record
+would push after all (it changed after the query, or the caller may update a record it can't
+read), that record alone is refused with the same message, unsaved and unsent, and the update
+lists it under `errors`.
 
 Any other save of a product or variant that overlaps a price or visibility push can be refused
-with MongoDB's own write-conflict error (a 500). A bulk update that changes several variants of
-one product sends their prices one after another.
+with MongoDB's own write-conflict error (a 500).
 
 What is left uncovered:
 
@@ -227,27 +239,6 @@ What is left uncovered:
   before the commit. If a hook that runs after the plugin's throws, or MongoDB can't finish the
   commit, Printify has the change and Payload doesn't. Save again, or run a sync to take
   Printify's side.
-- **A bulk update in which Printify refuses one record.** By default Payload runs a bulk update
-  (an update by query, or the admin's Edit many) in one transaction and keeps the records whose
-  hooks failed. A record whose push Printify refused is listed with its error, but its new price
-  or status is saved in Payload and Printify keeps the old one. The error says so: `Price saved
-  in Payload but not changed in Printify: Printify answered 422. Printify still holds the old
-  price.`, or the same starting with `Visibility`. When the write went out and got no clear answer
-  (a timeout, a dropped connection, a 5xx), it reads `Price saved in Payload, but Printify did not
-  confirm the change`, and asks you to check the price in Printify. To fix a record left this
-  way, run a sync, or save it with a different value and then the one you want.
-- **Closing that on MongoDB.** Set `bulkOperationsSingleTransaction: true` on the MongoDB
-  adapter. A refused record is then rolled back, and its error reads `Price not changed: ...` or
-  `Visibility not changed: ...`, as it does for an edit of one record. While `pushPrices` or
-  `pushVisibility` is on and the adapter is without that setting, the plugin logs a warning at
-  start. It still starts. `warnings: { bulkTransaction: false }` in the plugin options turns the
-  warning off for a host that accepts the gap.
-- **With that setting, the records a bulk update saved before its first refusal.** Seen on Payload
-  3.92.1: Payload gives a record its own transaction only after the first record of the update
-  has failed. The records before it share the transaction the update opened, and Payload rolls
-  that one back at the first failure. Those earlier records are listed as updated and Printify
-  has their change, while Payload is back on the old value. When a bulk update reports an error,
-  run a sync, or check the records it listed as updated.
 - **Without a transaction, a save Payload refuses after the push.** A visibility push outside a
   transaction (a standalone MongoDB, `transactionOptions: false`, or `disableTransaction: true`)
   and a price push under `allowUnguardedSends` go to Printify before Payload checks and saves the
@@ -274,6 +265,17 @@ variant. Two price edits for one Printify product made at the same moment can th
 and Payload with different prices, as nothing holds the second one back, and so can a save Payload
 refuses after the push. Only exactly `true` turns it on: any other value, such as the string
 `'true'`, leaves the requirement in place.
+
+With it on, bulk price and visibility edits are let through as well. Inside a transaction Payload
+saves a bulk update's records together and keeps a record whose hook failed, so a record whose
+push Printify refused stays saved in Payload while Printify holds the old value. Its error says
+so: `Price saved in Payload but not changed in Printify: Printify answered 422. Printify still
+holds the old price.`, or the same starting with `Visibility`. When the write went out and got no
+clear answer (a timeout, a dropped connection, a 5xx), it reads `Price saved in Payload, but
+Printify did not confirm the change`, and asks you to check the price in Printify. Run a sync to
+bring such a record back in line. Seen on Payload 3.92.1: with `bulkOperationsSingleTransaction:
+true` on the MongoDB adapter the refused record is rolled back, and so are the records the same
+update saved before it, whose change Printify already has.
 
 Tested on MongoDB only. With it on, don't edit orders while they are being paid.
 
@@ -463,7 +465,7 @@ use a small fake Payload. `test/real-db.test.ts` runs a real Payload with the of
 and multi-tenant plugins on an in-memory MongoDB replica set (`mongodb-memory-server`, which
 downloads a MongoDB binary on first run), with and without transactions. It covers the paid-order
 hook, saves made while an order is being sent, database transactions and the send ledger, the
-refusals without transactions, settling, webhooks, two stores on one Payload, price and visibility edits whose body names another record or store, price edits that overlap, price and visibility edits that Payload or Printify refuses or that overlap each other, bulk updates in which Printify refuses one record (with and without a transaction for each record), the plugin-only fields kept through REST
+refusals without transactions, settling, webhooks, two stores on one Payload, price and visibility edits whose body names another record or store, price edits that overlap, price and visibility edits that Payload or Printify refuses or that overlap each other, bulk price and visibility edits refused through REST and the Local API, bulk updates under `allowUnguardedSends` in which Printify refuses one record (with and without a transaction for each record), the plugin-only fields kept through REST
 and Local API writes, version restores and duplicates, and orders refused when a variant's link
 doesn't match its product. Nothing has been tested against Printify
 itself or on Postgres or SQLite.

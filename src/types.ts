@@ -30,7 +30,10 @@ export type PrintifyPluginOptions = {
    * sent after Payload has checked and saved the variant and before the
    * transaction commits, so a save Payload refuses sends nothing and a refusal
    * by Printify rolls the save back. Of two edits that overlap on one Printify
-   * product, the later is refused with a 409 before it sends anything.
+   * product, the later is refused with a 409 before it sends anything. A bulk
+   * update (an update by query, or the admin's Edit many) that would change the
+   * price of a synced variant is refused with a 400 before anything is saved
+   * or sent: edit one variant at a time.
    */
   pushPrices?: boolean
   /**
@@ -41,7 +44,10 @@ export type PrintifyPluginOptions = {
    * after Payload has checked and saved the product and before the
    * transaction commits, and one that overlaps another save of the product is
    * refused with a 409 before it sends anything. Without a transaction it is
-   * sent before the save.
+   * sent before the save. A bulk update (an update by query, or the admin's
+   * Edit many, Publish many and Unpublish many) that would publish or unpublish
+   * a synced product is refused with a 400 before anything is saved or sent:
+   * publish or unpublish one product at a time.
    */
   pushVisibility?: boolean
   /**
@@ -106,20 +112,12 @@ export type PrintifyPluginOptions = {
    * is being sent can lose its Printify record, and setting it back to pending, then to processing,
    * can then create a second Printify order. Price pushes also go out without a transaction, before
    * the save, so two price edits for one product at the same moment, or a save Payload refuses after
-   * the push, can leave Printify and Payload with different prices. Only exactly `true` turns it on.
+   * the push, can leave Printify and Payload with different prices. Bulk price and visibility
+   * edits are let through too, and one can keep a record whose push Printify refused, with an
+   * error that says so. Only exactly `true` turns it on.
    * See the README before turning it on.
    */
   allowUnguardedSends?: boolean
-  /** Warnings the plugin logs at start. Each is on unless set to exactly `false`. */
-  warnings?: {
-    /**
-     * Warn when `pushPrices` or `pushVisibility` is on and the MongoDB adapter is without
-     * `bulkOperationsSingleTransaction: true`. A bulk update then saves its records together, and
-     * a record whose push Printify refused is kept, with an error that says so. The README, under
-     * Database transactions, says what the adapter setting changes and what it leaves. Default true.
-     */
-    bulkTransaction?: boolean
-  }
   /** Settling orders whose Printify create had an unclear outcome. */
   settle?: {
     /**

@@ -177,40 +177,13 @@ describe('config', () => {
   })
 })
 
-describe('the bulk update warning at start', () => {
-  const run = async (options: PrintifyPluginOptions, db: Record<string, unknown>) => {
+describe('at start, with pushes on', () => {
+  it('logs no warning about bulk updates, which are refused when they would push', async () => {
     const warnings: unknown[] = []
-    const config = printifyPlugin(options)({ collections, endpoints: [] } as unknown as Config) as Config
-    await config.onInit!({ db, logger: { error: () => {}, warn: (m: unknown) => void warnings.push(m) } } as never)
-    return warnings
-  }
-  const tx = fakeTransactions()
-  const on = { apiToken: 't', shopId: '1' }
-
-  it('warns when prices or visibility are pushed and a bulk update saves its records together', async () => {
-    for (const push of [{ pushPrices: true }, { pushVisibility: true }, { pushPrices: true, pushVisibility: true }]) {
-      const warnings = await run({ ...on, ...push }, tx.db)
-      expect(warnings).toHaveLength(1)
-      expect(String(warnings[0])).toMatch(/a bulk update can keep a record whose price or visibility Printify refused/)
-      expect(String(warnings[0])).toMatch(/bulkOperationsSingleTransaction: true/)
-      expect(String(warnings[0])).toMatch(/warnings: \{ bulkTransaction: false \}/)
-    }
-  })
-
-  it('stays quiet when the adapter gives each record its own transaction', async () => {
-    expect(await run({ ...on, pushPrices: true, pushVisibility: true }, { ...tx.db, bulkOperationsSingleTransaction: true })).toEqual([])
-  })
-
-  it('stays quiet when the host turned the warning off, and only then', async () => {
-    expect(await run({ ...on, pushPrices: true, pushVisibility: true, warnings: { bulkTransaction: false } }, tx.db)).toEqual([])
-    expect(await run({ ...on, pushPrices: true, warnings: { bulkTransaction: true } }, tx.db)).toHaveLength(1)
-    expect(await run({ ...on, pushPrices: true, warnings: {} }, tx.db)).toHaveLength(1)
-  })
-
-  it('stays quiet when nothing is pushed, the plugin is off, or pushes can’t run after the save', async () => {
-    expect(await run(on, tx.db)).toEqual([])
-    expect(await run({ pushPrices: true }, tx.db)).toEqual([])
-    expect(await run({ ...on, pushPrices: true, allowUnguardedSends: true }, { ...tx.db, transactionOptions: undefined })).toEqual([])
+    const tx = fakeTransactions()
+    const config = printifyPlugin({ apiToken: 't', shopId: '1', pushPrices: true, pushVisibility: true })({ collections, endpoints: [] } as unknown as Config) as Config
+    await config.onInit!({ db: tx.db, logger: { error: () => {}, warn: (m: unknown) => void warnings.push(m) } } as never)
+    expect(warnings).toEqual([])
   })
 })
 

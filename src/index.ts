@@ -1,5 +1,6 @@
 import { APIError, type CollectionConfig, type Payload, type Plugin } from 'payload'
 
+import { refuseBulkPush } from './bulk'
 import { clientOf, PrintifyClient } from './client'
 import {
   COPIED,
@@ -11,7 +12,7 @@ import {
   VARIANT_LINK,
   variantPrintifyField,
 } from './fields'
-import { canGuard, forgetBulkUpdate, inTransaction, NO_TRANSACTION_UPDATE, noteBulkUpdate, perRecordBulk } from './guard'
+import { canGuard, forgetBulkUpdate, inTransaction, NO_TRANSACTION_UPDATE, noteBulkUpdate } from './guard'
 import { DEFAULT_LEDGER, ledgerCollection } from './ledger'
 import { submitOrderHook } from './orders'
 import { lockGroup } from './own'
@@ -42,10 +43,6 @@ export const PRINTIFY_TOPICS = [
   'order:shipment:created',
   'order:shipment:delivered',
 ] as const
-
-/** What the plugin warns at start when a bulk update could keep a record Printify refused. */
-export const BULK_WARNING =
-  'Printify: a bulk update can keep a record whose price or visibility Printify refused, leaving the two different. Set bulkOperationsSingleTransaction: true on the MongoDB adapter so a refused record is rolled back, or set warnings: { bulkTransaction: false } in the plugin options to turn this warning off. See the plugin README, Database transactions.'
 
 const resolve = (o: PrintifyPluginOptions): ResolvedPrintifyOptions => ({
   ...o,
@@ -106,7 +103,8 @@ export const printifyPlugin =
           fields: [...productContentFields(c), ...c.fields, productPrintifyField],
           hooks: {
             ...c.hooks,
-            beforeOperation: [...(c.hooks?.beforeOperation ?? []), noteBulkUpdate],
+            // The refusal first, so a refused bulk update leaves nothing noted.
+            beforeOperation: [...(c.hooks?.beforeOperation ?? []), refuseBulkPush(opts, 'visibility'), noteBulkUpdate],
             afterOperation: [...(c.hooks?.afterOperation ?? []), forgetBulkUpdate],
             beforeChange: [...(c.hooks?.beforeChange ?? []), lockProduct, pushVisibilityHook(opts)],
             // Last, so the push goes out only after every hook before it has passed.
@@ -119,7 +117,7 @@ export const printifyPlugin =
           fields: [...c.fields, variantPrintifyField],
           hooks: {
             ...c.hooks,
-            beforeOperation: [...(c.hooks?.beforeOperation ?? []), noteBulkUpdate],
+            beforeOperation: [...(c.hooks?.beforeOperation ?? []), refuseBulkPush(opts, 'price'), noteBulkUpdate],
             afterOperation: [...(c.hooks?.afterOperation ?? []), forgetBulkUpdate],
             beforeChange: [...(c.hooks?.beforeChange ?? []), lockVariant, pushVariantPriceHook(opts)],
             // The push last, so it goes out only after every hook before it has passed.
@@ -149,9 +147,6 @@ export const printifyPlugin =
           payload.logger.error(
             'Printify: paid orders will NOT be sent and settling is refused. Sending needs MongoDB with transactions (a replica set, with transactionOptions left on). See the plugin README, Database transactions.',
           )
-        // Pushes go out after the save only where the plugin can rely on transactions, so only there can a bulk update keep a refused record.
-        if (opts.enabled && (opts.pushPrices || opts.pushVisibility) && opts.warnings?.bulkTransaction !== false && canGuard(payload) && !perRecordBulk(payload))
-          payload.logger.warn(BULK_WARNING)
       },
     }
   }

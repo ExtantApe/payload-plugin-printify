@@ -2,6 +2,42 @@
 
 Newest first.
 
+## 2026-12-03: bulk price and visibility edits are refused
+
+Suite: 253 tests in 7 files. Fifteen are new since the entry below: seven on the real database, seven on the fake Payload in the new `test/bulk.test.ts`, one in `plugin.test.ts` in place of the four warning tests, which went with the warning. Each real-database refusal test uses two records and checks the answer's status, its exact message, that both records are stored exactly as before (the whole record, compared with a copy read first), and that the fake Printify received no request of any kind.
+
+| Promise | Tests |
+| --- | --- |
+| A bulk price edit over REST is refused with a 400 and the fixed message, and nothing is saved or sent | `real-db.test.ts` "refuses a bulk price edit over REST with a 400, by query, by a list of ids as Edit many sends, and as a draft, changing neither variant and sending nothing" |
+| The same through the Local API, with `overrideAccess: false` and with its default | `real-db.test.ts` "refuses a bulk price edit through the Local API, with overrideAccess false and with its default, changing neither variant and sending nothing" |
+| A bulk unpublish and a bulk publish over REST are refused the same way | `real-db.test.ts` "refuses a bulk unpublish and a bulk publish over REST with a 400, changing neither product and sending nothing" |
+| A bulk unpublish through the Local API, both ways | `real-db.test.ts` "refuses a bulk unpublish through the Local API, with overrideAccess false and with its default, changing neither product and sending nothing" |
+| A record the first check could not see is refused on its own, unsaved and unsent | `real-db.test.ts` "refuses a record on its own, unsaved and unsent, when the check before the bulk update could not see it" (an editor who may update a draft variant and can't read it; the Local API and REST) |
+| A bulk edit that changes neither a price nor what is published goes through | `real-db.test.ts` "lets a bulk edit through that changes neither a price nor what is published, and sends nothing" (a variant's own price; two published products renamed and saved as published) |
+| An edit of one record still pushes | `real-db.test.ts` "still pushes an edit of one variant and an unpublish of one product" |
+| The check reads as the caller unless `overrideAccess` is exactly `true` | `bulk.test.ts` "reads as the caller unless overrideAccess is exactly true" |
+| What the check asks the database, for prices and for each direction of visibility | `bulk.test.ts` "refuses a bulk price edit when a matched variant is linked to Printify at another price, before anything else runs"; "refuses a bulk unpublish and a bulk publish when a matched product is linked to Printify in the other state" |
+| A bulk update that sets no price or status passes without a query, and a draft save doesn't count as an unpublish | `bulk.test.ts` "lets a bulk update through without a query when what it sets can’t push" |
+| The update runs on its own copy of the request, and only that copy refuses a record's push | `bulk.test.ts` "lets a bulk update through when no matched record would push, and refuses a record of it that would after all" |
+| Edits of one record, other operations, the plugin's own writes and hosts with the push off are left alone | `bulk.test.ts` "leaves alone an edit of one record, other operations, the plugin’s own writes, and hosts with the push or the plugin off" |
+| `allowUnguardedSends` turns the refusal off only when exactly `true` | `bulk.test.ts` "is off under allowUnguardedSends only when it is exactly true" |
+| No warning at start about bulk updates | `plugin.test.ts` "logs no warning about bulk updates, which are refused when they would push" |
+
+The seven real-database tests and the `bulk.test.ts` refusals fail on the code before this change, which ran the update.
+
+### Tests changed
+
+- The bulk tests from the entry below (a kept record's messages, the adapter setting, two prices sent by one bulk update) now run with `allowUnguardedSends` on, the one case where a bulk update that pushes still runs. Their names say so. They still cover the messages and the code that notes a bulk update's transaction, which stay.
+- The four tests of the warning at start are removed with the warning and the `warnings.bulkTransaction` option.
+
+### Gaps skipped
+
+- The admin's Edit many, Publish many and Unpublish many in a browser. The tests send the same REST requests: a `PATCH` with a list of ids, with and without `draft=true`.
+- A bulk edit of variants that aren't linked to Printify, on a real database. The stores here have no such variants; the query that leaves them out is checked on the fake Payload.
+- A record that changes between the check and the update. The editor test reaches the same second check by another road.
+- A bulk update with `trash`, or on a collection with a status per locale: passed through to the query, not run.
+- GraphQL, as before.
+
 ## 2026-12-03: what a refused push says, and the bulk update warning
 
 Suite: 242 tests in 6 files (13 new). The fake Printify can now answer a product write, a publish or an unpublish with a response of the test's choosing, so a test can have Printify refuse with a 4xx as well as fail the connection. The bulk tests sort their update by price so the order the records are saved in is fixed. Real-database tests use the in-memory MongoDB replica set.

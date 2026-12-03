@@ -1,12 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-03)
 
-Breaking for hosts that push prices or visibility, so the next release has to be a 0.x minor (0.4.0): set `access.manage` before upgrading (see below). Price pushes also need database transactions now, and bulk price and visibility edits are refused.
+**Security release: yes. Host action: required.** Breaking for hosts that push prices or visibility: set `access.manage` before upgrading (see below). Price pushes also need database transactions now, and bulk price and visibility edits are refused.
 
 ### Breaking
-
-These call for the next minor release.
 
 - **With no `access.manage`, price and visibility pushes now get a 403.** Before, a variant price edit or a publish or unpublish went to Printify with no check. Now it is refused, and nothing changes, unless `access.manage` answers exactly `true`. Hosts that set `pushPrices` or `pushVisibility` must set `access.manage`. A host whose `access.manage` was written only for settling must now also answer for `'price'` and `'visibility'`. Edits that push nothing, and the plugin's own writes (the sync, webhooks and sending a paid order), don't ask.
 - **A price edit that is pushed to Printify now needs a database transaction.** Outside one (a standalone MongoDB, `transactionOptions: false`, another database adapter, or a Local API update with `disableTransaction: true`) the edit is refused with a 409, nothing is sent and the price stays as it was. A host that pushed prices without transactions before must turn them on, or set `allowUnguardedSends`, when it upgrades. This is the rule paid orders already follow, and `allowUnguardedSends: true` (exactly `true`) turns it off for prices too, without the protection described under Fixed. Edits that push nothing are not affected. The README says the same under Database transactions.

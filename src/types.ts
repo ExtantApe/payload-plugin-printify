@@ -26,15 +26,22 @@ export type PrintifyPluginOptions = {
    * Price edits made in Payload (on a synced variant) are written back to the
    * Printify product, so both stay the same. Default false: Printify's prices
    * win and edits are overwritten by the next sync. A pushed edit needs a
-   * database transaction (see `allowUnguardedSends`); of two that overlap on
-   * one Printify product, the later is refused with a 409 before it sends anything.
+   * database transaction (see `allowUnguardedSends`). Inside one, the price is
+   * sent after Payload has checked and saved the variant and before the
+   * transaction commits, so a save Payload refuses sends nothing and a refusal
+   * by Printify rolls the save back. Of two edits that overlap on one Printify
+   * product, the later is refused with a 409 before it sends anything.
    */
   pushPrices?: boolean
   /**
    * Publishing or unpublishing a synced product in Payload publishes or
    * unpublishes it in Printify too (Printify's own `visible` flag is
    * read-only; it follows). Default false: Printify's visibility wins and is
-   * copied on each sync.
+   * copied on each sync. Inside a database transaction the change is sent
+   * after Payload has checked and saved the product and before the
+   * transaction commits, and one that overlaps another save of the product is
+   * refused with a 409 before it sends anything. Without a transaction it is
+   * sent before the save.
    */
   pushVisibility?: boolean
   /**
@@ -62,7 +69,11 @@ export type PrintifyPluginOptions = {
    * Called right before the plugin changes anything in Printify: sending an
    * order (it costs money), pushing a price or a publish/unpublish. Throw to
    * block it. A blocked order is marked "held" with the error message; a
-   * blocked price or visibility change is refused. For a price or visibility change, `doc` is the stored record and `data` is what the request would change. Use it to keep staging/test copies away from a real shop.
+   * blocked price or visibility change is refused with a 403 and a fixed
+   * message; what you threw goes to the server log only. For a price or
+   * visibility change, `doc` is the stored record and `data` is what the
+   * request would change, and it is asked before Payload checks and saves the
+   * record. Use it to keep staging/test copies away from a real shop.
    */
   beforePrintifyWrite?: (args: { action: 'order' | 'price' | 'visibility'; doc: Record<string, unknown>; data?: Record<string, unknown>; req: PayloadRequest }) => void | Promise<void>
   /**
@@ -93,9 +104,10 @@ export type PrintifyPluginOptions = {
    * Payload's `transactionOptions` left on), refuses order updates made outside one, and on any other
    * database sends nothing. Turning this on drops that guarantee: an order saved by anyone while it
    * is being sent can lose its Printify record, and setting it back to pending, then to processing,
-   * can then create a second Printify order. Price pushes also go out without a transaction, so two
-   * price edits for one product at the same moment can leave Printify and Payload with different
-   * prices. See the README before turning it on.
+   * can then create a second Printify order. Price pushes also go out without a transaction, before
+   * the save, so two price edits for one product at the same moment, or a save Payload refuses after
+   * the push, can leave Printify and Payload with different prices. Only exactly `true` turns it on.
+   * See the README before turning it on.
    */
   allowUnguardedSends?: boolean
   /** Settling orders whose Printify create had an unclear outcome. */

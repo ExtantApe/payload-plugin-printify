@@ -2,6 +2,34 @@
 
 Newest first.
 
+## 2026-12-02: pushes after the save, and visibility changes that overlap
+
+Suite: 229 tests in 6 files (17 new). The fake Printify can now hold a publish or unpublish before it answers, as it could a product write. `test/tx.ts` gained `saveVariant` and `saveProduct`, which run a hook pair the way Payload does: beforeChange, a step where Payload's checks and save would be, then afterChange. Real-database tests use the in-memory MongoDB replica set and go through REST unless noted. Each checks the answer, what is stored and what the fake Printify received.
+
+| Promise | Tests |
+| --- | --- |
+| A price edit Payload refuses for another field sends nothing | `real-db.test.ts` "sends nothing for a price edit whose save Payload refuses for another field" (400, no calls, price unchanged on both sides, then the clean edit goes through); `plugin.test.ts` "sends nothing before the save inside a transaction, and nothing at all when Payload refuses the save" |
+| A publish Payload refuses sends nothing | `real-db.test.ts` "sends nothing for a publish whose save Payload refuses" (empty title, 400, no calls, still a draft); `plugin.test.ts` "takes the product and sends nothing before the save, and nothing at all when Payload refuses the save" |
+| A refusal by Printify after the save rolls the save back | `real-db.test.ts` "rolls the save back when Printify refuses a price or an unpublish after Payload saved it" (a locked product for both, and a failed price write: 409, 409 and 502, the price, the product's from price and the status unchanged) |
+| An unpublish during an open price edit is a 409 and sends nothing, and so is a price edit during an open unpublish | `real-db.test.ts` "refuses an unpublish while a price edit of the product is open, and a price edit while an unpublish is open, sending nothing for either" (each first request held at Printify with its transaction open) |
+| Of two unpublishes at once, one is saved and sent and the other is a 409 or finds nothing to do; never a 500 | `real-db.test.ts` "answers 200 and 409 to two unpublishes of one product at once, and sends one" (three rounds, the first held at Printify); "never answers 500 to two unpublishes sent together with nothing held, and sends one" (six rounds); `plugin.test.ts` "refuses with a 409, before reading Printify, when another save holds the product" |
+| `allowUnguardedSends` counts only when exactly `true` | `real-db.test.ts` "refuses a pushed price edit when allowUnguardedSends is anything but exactly true" (a database without transactions, four near-true values, 409, no calls, price unchanged); `plugin.test.ts` "refuses outside a transaction unless allowUnguardedSends is exactly true" |
+| A `beforePrintifyWrite` refusal answers with a fixed message and logs the host's words | `real-db.test.ts` "answers a refusal by the host’s beforePrintifyWrite with a fixed message, and keeps its words in the server log" (price and unpublish, 403, the thrown text absent from both answers and present in the log, no calls, nothing changed); `plugin.test.ts` "refuses the edit when the guard blocks it…" and "refuses the change when the guard blocks it…" |
+| Without a transaction a visibility push still goes out, before the save | `real-db.test.ts` "still pushes an unpublish and a publish before the save, as it did, when there is no transaction to hold"; `plugin.test.ts` "pushes before the save, taking nothing, when the request has no transaction" |
+| The price sent is the one saved; a push left waiting by a refused save is not sent by a later save | `plugin.test.ts` "sends the price that was saved when a later hook changed it, and nothing when it was put back"; the two "…nothing at all when Payload refuses the save" tests |
+| In a bulk update, a record whose push Printify refuses is rolled back alone when each record has its own transaction | `real-db.test.ts` "rolls back that record alone when the adapter gives each record its own transaction" (a third store with `bulkOperationsSingleTransaction: true`, Local API) |
+
+Seven of the nine new real-database tests outside the bulk group fail on the code before this change: the refused price edit and the refused publish had each sent two calls, the unpublish during a price edit answered 500, both two-unpublish tests failed, the host's message was shown, and a near-true `allowUnguardedSends` let the push through. The roll-back test and the no-transaction visibility test pass on both and guard the behavior kept. The two race groups ("pushes wait for Payload’s checks and its save" and "price edits that overlap") were run 20 times on their own, passing each time.
+
+### Gaps skipped
+
+- A bulk update that Payload runs as one transaction, in which Printify refuses one record's push: the record is reported but stays saved. This is a known gap, new with this change for Printify refusals, and the README lists it. `real-db.test.ts` "reports that record’s error but keeps its save when the whole bulk update is one transaction (Payload’s default, a known gap)" pins it so a change in Payload or here shows up.
+- A hook that throws after the plugin's push, or a commit that fails: the plugin has no hook after the commit. The README lists it.
+- Without a transaction: a save Payload refuses after a visibility push or an unguarded price push, and two such pushes at once. Nothing can be held or rolled back there. The README lists both.
+- A draft save of a variant that carries a new price: it is pushed as before. Not looked at here.
+- A response narrowed by `select` that leaves the price or status out: the hook falls back to the value it allowed. Checked by reading the code only.
+- GraphQL and the admin UI in a browser, as before.
+
 ## 2026-12-02: price edits that overlap
 
 Suite: 212 tests in 6 files. Printify is a fake `fetch` that now keeps the variant list it is sent, so a test can read the price Printify ends on. Real-database tests use the in-memory MongoDB replica set.

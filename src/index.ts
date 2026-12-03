@@ -15,11 +15,11 @@ import { canGuard, inTransaction, NO_TRANSACTION_UPDATE } from './guard'
 import { DEFAULT_LEDGER, ledgerCollection } from './ledger'
 import { submitOrderHook } from './orders'
 import { lockGroup } from './own'
-import { productFromPriceHook, pushVariantPriceHook } from './prices'
+import { productFromPriceHook, pushSavedPriceHook, pushVariantPriceHook } from './prices'
 import { settleEndpoint } from './settle'
 import { storeScope, syncPrintifyProduct, unpublishPrintifyProduct } from './sync'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from './types'
-import { pushVisibilityHook } from './visibility'
+import { pushSavedVisibilityHook, pushVisibilityHook } from './visibility'
 import { webhookEndpoint } from './webhook'
 
 export type { PrintifyPluginOptions, ResolvedPrintifyOptions } from './types'
@@ -100,7 +100,12 @@ export const printifyPlugin =
         return {
           ...c,
           fields: [...productContentFields(c), ...c.fields, productPrintifyField],
-          hooks: { ...c.hooks, beforeChange: [...(c.hooks?.beforeChange ?? []), lockProduct, pushVisibilityHook(opts)] },
+          hooks: {
+            ...c.hooks,
+            beforeChange: [...(c.hooks?.beforeChange ?? []), lockProduct, pushVisibilityHook(opts)],
+            // Last, so the push goes out only after every hook before it has passed.
+            afterChange: [...(c.hooks?.afterChange ?? []), pushSavedVisibilityHook(opts)],
+          },
         }
       if (c.slug === opts.collections.variants)
         return {
@@ -109,7 +114,8 @@ export const printifyPlugin =
           hooks: {
             ...c.hooks,
             beforeChange: [...(c.hooks?.beforeChange ?? []), lockVariant, pushVariantPriceHook(opts)],
-            afterChange: [...(c.hooks?.afterChange ?? []), productFromPriceHook(opts)],
+            // The push last, so it goes out only after every hook before it has passed.
+            afterChange: [...(c.hooks?.afterChange ?? []), productFromPriceHook(opts), pushSavedPriceHook(opts)],
           },
         }
       if (c.slug === opts.collections.orders)

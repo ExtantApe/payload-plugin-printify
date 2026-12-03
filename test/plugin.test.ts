@@ -4,11 +4,11 @@ import { describe, expect, it } from 'vitest'
 
 import { mapPrintifyProduct, printifyPlugin, validPrintifySignature, type PrintifyProduct } from '../src'
 import { mergeImageAlt } from '../src/sync'
-import { pushVariantPriceHook } from '../src/prices'
+import { pushSavedPriceHook, pushVariantPriceHook } from '../src/prices'
 import { pushVisibilityHook } from '../src/visibility'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from '../src/types'
 import { webhookEndpoint } from '../src/webhook'
-import { fakeTransactions, liveTransaction } from './tx'
+import { fakeTransactions, liveTransaction, saveProduct, saveVariant } from './tx'
 
 const NOT_YES: [string, unknown][] = [
   ['no callback', undefined],
@@ -183,8 +183,7 @@ describe('price push', () => {
     ({ transactionID: live.transactionID, payload: { db: live.db, findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) } }) as unknown as PayloadRequest
   const req = reqWith(liveTransaction())
   const run = (options: PrintifyPluginOptions, price: number, context: Record<string, unknown> = {}, on: PayloadRequest = req) => {
-    const hook = pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, ...options }).custom.printify)
-    return hook({ data: { priceInUSD: price }, originalDoc: variant, operation: 'update', req: on, context } as never)
+    return saveVariant(configure({ apiToken: 't', shopId: '123', pushPrices: true, ...options }).custom.printify, { data: { priceInUSD: price }, originalDoc: variant, req: on, context })
   }
 
   it('takes the product, then the variant, before it reads Printify', async () => {
@@ -256,12 +255,12 @@ describe('price push', () => {
       }
       return Response.json(structuredClone(held))
     }) as typeof globalThis.fetch
-    const hook = pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, fetch }).custom.printify)
+    const opts = configure({ apiToken: 't', shopId: '123', pushPrices: true, fetch }).custom.printify
     const otherId = held.variants.find((v) => v.id !== 1002)!.id
     const other = { id: 'v1', product: 'p1', priceInUSD: 2500, printify: { variantId: otherId } }
     await Promise.all([
-      hook({ data: { priceInUSD: 2300 }, originalDoc: variant, operation: 'update', req, context: {} } as never),
-      hook({ data: { priceInUSD: 2700 }, originalDoc: other, operation: 'update', req, context: {} } as never),
+      saveVariant(opts, { data: { priceInUSD: 2300 }, originalDoc: variant, req }),
+      saveVariant(opts, { data: { priceInUSD: 2700 }, originalDoc: other, req }),
     ])
     expect(held.variants.find((v) => v.id === 1002)!.price).toBe(2300)
     expect(held.variants.find((v) => v.id === otherId)!.price).toBe(2700)
@@ -280,10 +279,55 @@ describe('price push', () => {
   it('refuses the edit when the guard blocks it or the product is locked', async () => {
     const fake = fakePrintify(tee())
     const blocked = run({ fetch: fake.fetch, beforePrintifyWrite: () => { throw new Error('staging only reads Printify') } }, 2300)
-    await expect(blocked).rejects.toThrow(/staging only reads Printify/)
+    await expect(blocked).rejects.toMatchObject({ status: 403, message: 'Price not changed: this site’s check before writing to Printify refused it.' })
     const locked = fakePrintify(tee({ is_locked: true }))
     await expect(run({ fetch: locked.fetch }, 2300)).rejects.toThrow(/publishing/)
     expect(fake.puts.length + locked.puts.length).toBe(0)
+  })
+
+  it('sends nothing before the save inside a transaction, and nothing at all when Payload refuses the save', async () => {
+    const fake = fakePrintify(tee())
+    const sent: unknown[] = []
+    const fetch = ((...args: Parameters<typeof globalThis.fetch>) => (sent.push(args[0]), fake.fetch(...args))) as typeof globalThis.fetch
+    const opts = configure({ apiToken: 't', shopId: '123', pushPrices: true, fetch }).custom.printify
+    const on = reqWith(liveTransaction())
+    let atSave: number | null = null
+    const refused = saveVariant(opts, { data: { priceInUSD: 2300 }, originalDoc: variant, req: on }, () => {
+      atSave = sent.length
+      throw new Error('The following field is invalid: options')
+    })
+    await expect(refused).rejects.toThrow(/invalid/)
+    expect(atSave).toBe(0)
+    expect(sent).toEqual([])
+    // A later save of the record on the same request that leaves the price alone sends nothing for the refused one.
+    await saveVariant(opts, { data: { title: 'Renamed' }, originalDoc: variant, req: on })
+    expect(sent).toEqual([])
+    // A save that goes through sends once, after the save.
+    await saveVariant(opts, { data: { priceInUSD: 2300 }, originalDoc: variant, req: on }, () => void (atSave = sent.length))
+    expect(atSave).toBe(0)
+    expect(fake.puts).toHaveLength(1)
+  })
+
+  it('refuses outside a transaction unless allowUnguardedSends is exactly true', async () => {
+    const live = liveTransaction()
+    const fake = fakePrintify(tee())
+    for (const almost of ['true', 'yes', 1, {}, false, undefined])
+      await expect(run({ fetch: fake.fetch, allowUnguardedSends: almost as never }, 2300, {}, reqWith({ db: live.db }))).rejects.toMatchObject({ status: 409 })
+    expect(fake.puts).toHaveLength(0)
+  })
+
+  it('sends the price that was saved when a later hook changed it, and nothing when it was put back', async () => {
+    const fake = fakePrintify(tee())
+    const opts = configure({ apiToken: 't', shopId: '123', pushPrices: true, fetch: fake.fetch }).custom.printify
+    const before = pushVariantPriceHook(opts)
+    const after = pushSavedPriceHook(opts)
+    const on = reqWith(liveTransaction())
+    await before({ data: { priceInUSD: 2300 }, originalDoc: variant, operation: 'update', req: on, context: {} } as never)
+    await after({ doc: { ...variant, priceInUSD: 2400 }, previousDoc: variant, req: on, context: {} } as never)
+    expect(fake.puts.map((p) => p.body.variants.find((v) => v.id === 1002)!.price)).toEqual([2400])
+    await before({ data: { priceInUSD: 2300 }, originalDoc: variant, operation: 'update', req: on, context: {} } as never)
+    await after({ doc: { ...variant }, previousDoc: variant, req: on, context: {} } as never)
+    expect(fake.puts).toHaveLength(1)
   })
 
   it('leaves sync writes, unchanged prices and disabled pushes alone', async () => {
@@ -306,8 +350,9 @@ describe('visibility push', () => {
     return { posts, fetch }
   }
   const run = (options: PrintifyPluginOptions, status: string, original = product, query: Record<string, unknown> = {}, context: Record<string, unknown> = {}) => {
-    const hook = pushVisibilityHook(configure({ apiToken: 't', shopId: '123', pushVisibility: true, ...options }).custom.printify)
-    return hook({ data: { _status: status }, originalDoc: original, operation: 'update', req: { query } as PayloadRequest, context } as never)
+    const live = liveTransaction()
+    const on = { query, transactionID: live.transactionID, payload: { db: live.db } } as unknown as PayloadRequest
+    return saveProduct(configure({ apiToken: 't', shopId: '123', pushVisibility: true, ...options }).custom.printify, { data: { _status: status }, originalDoc: original, req: on, context })
   }
 
   it('unpublishes and publishes in Printify', async () => {
@@ -329,9 +374,55 @@ describe('visibility push', () => {
     expect(fake.posts).toHaveLength(0)
   })
 
+  it('takes the product and sends nothing before the save, and nothing at all when Payload refuses the save', async () => {
+    const fake = calls(tee())
+    const sent: unknown[] = []
+    const fetch = ((...args: Parameters<typeof globalThis.fetch>) => (sent.push(args[0]), fake.fetch(...args))) as typeof globalThis.fetch
+    const opts = configure({ apiToken: 't', shopId: '123', pushVisibility: true, fetch }).custom.printify
+    const live = liveTransaction()
+    const on = { query: {}, transactionID: live.transactionID, payload: { db: live.db } } as unknown as PayloadRequest
+    const refused = saveProduct(opts, { data: { _status: 'draft' }, originalDoc: product, req: on }, () => {
+      expect(live.taken).toEqual(['products p1'])
+      expect(sent).toEqual([])
+      throw new Error('The following field is invalid: title')
+    })
+    await expect(refused).rejects.toThrow(/invalid/)
+    expect(sent).toEqual([])
+    // A later save on the same request that leaves the status alone sends nothing for the refused one.
+    await saveProduct(opts, { data: { title: 'Renamed' }, originalDoc: product, req: on })
+    expect(fake.posts).toEqual([])
+  })
+
+  it('refuses with a 409, before reading Printify, when another save holds the product', async () => {
+    const conflict = () => {
+      throw Object.assign(new Error('Write conflict during plan execution'), { code: 112, codeName: 'WriteConflict' })
+    }
+    for (const refuse of [{ products: conflict }, { products: () => null }]) {
+      const fake = calls(tee())
+      const sent: unknown[] = []
+      const fetch = ((...args: Parameters<typeof globalThis.fetch>) => (sent.push(args[0]), fake.fetch(...args))) as typeof globalThis.fetch
+      const live = liveTransaction(refuse)
+      const on = { query: {}, transactionID: live.transactionID, payload: { db: live.db } } as unknown as PayloadRequest
+      const attempt = saveProduct(configure({ apiToken: 't', shopId: '123', pushVisibility: true, fetch }).custom.printify, { data: { _status: 'draft' }, originalDoc: product, req: on })
+      await expect(attempt).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/this product was being saved by someone else at the same moment/) })
+      expect(sent).toEqual([])
+    }
+  })
+
+  it('pushes before the save, taking nothing, when the request has no transaction', async () => {
+    const fake = calls(tee())
+    const live = liveTransaction()
+    const on = { query: {}, payload: { db: live.db } } as unknown as PayloadRequest
+    let atSave: number | null = null
+    await saveProduct(configure({ apiToken: 't', shopId: '123', pushVisibility: true, fetch: fake.fetch }).custom.printify, { data: { _status: 'draft' }, originalDoc: product, req: on }, () => void (atSave = fake.posts.length))
+    expect(atSave).toBe(1)
+    expect(fake.posts).toHaveLength(1)
+    expect(live.taken).toEqual([])
+  })
+
   it('refuses the change when the guard blocks it or the product is locked', async () => {
     const fake = calls(tee())
-    await expect(run({ fetch: fake.fetch, beforePrintifyWrite: () => { throw new Error('staging only reads Printify') } }, 'draft')).rejects.toThrow(/staging/)
+    await expect(run({ fetch: fake.fetch, beforePrintifyWrite: () => { throw new Error('staging only reads Printify') } }, 'draft')).rejects.toMatchObject({ status: 403, message: 'Not unpublished: this site’s check before writing to Printify refused it.' })
     const locked = calls(tee({ is_locked: true }))
     await expect(run({ fetch: locked.fetch }, 'draft')).rejects.toThrow(/publishing/)
     expect(fake.posts.length + locked.posts.length).toBe(0)
@@ -349,21 +440,9 @@ describe('access.manage on price and visibility pushes', () => {
     transactionID: live.transactionID,
   } as unknown as PayloadRequest
   const price = (options: Partial<PrintifyPluginOptions>) =>
-    pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, access: undefined, ...options }).custom.printify)({
-      data: { priceInUSD: 2300 },
-      originalDoc: variant,
-      operation: 'update',
-      req,
-      context: {},
-    } as never)
+    saveVariant(configure({ apiToken: 't', shopId: '123', pushPrices: true, access: undefined, ...options }).custom.printify, { data: { priceInUSD: 2300 }, originalDoc: variant, req })
   const visibility = (options: Partial<PrintifyPluginOptions>) =>
-    pushVisibilityHook(configure({ apiToken: 't', shopId: '123', pushVisibility: true, access: undefined, ...options }).custom.printify)({
-      data: { _status: 'draft' },
-      originalDoc: product,
-      operation: 'update',
-      req: { ...req, query: {} } as PayloadRequest,
-      context: {},
-    } as never)
+    saveProduct(configure({ apiToken: 't', shopId: '123', pushVisibility: true, access: undefined, ...options }).custom.printify, { data: { _status: 'draft' }, originalDoc: product, req: { ...req, query: {} } })
   const fakeAll = () => {
     const sent: string[] = []
     const fetch = (async (url: string, init?: RequestInit) => {

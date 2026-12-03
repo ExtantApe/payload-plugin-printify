@@ -1,7 +1,7 @@
-import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type CollectionSlug, type PayloadRequest } from 'payload'
+import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type CollectionSlug } from 'payload'
 
 import { clientOf, PrintifyError } from './client'
-import { inTransaction } from './guard'
+import { askBeforeWrite, inTransaction, pushes, take } from './guard'
 import { mayManage, NOT_MANAGER } from './manage'
 import type { ResolvedPrintifyOptions } from './types'
 
@@ -17,29 +17,6 @@ export const NO_TRANSACTION_PRICE =
 /** What the later of two overlapping price edits on one Printify product is refused with. */
 export const PRICE_BUSY =
   'Price not changed: this product or variant was being saved by someone else at the same moment. Nothing was sent to Printify. Reload and try again.'
-
-/** MongoDB's answer to a write on a record another transaction changed first. */
-const isWriteConflict = (error: unknown) => {
-  const e = error as { code?: unknown; codeName?: unknown; hasErrorLabel?: (label: string) => boolean } | null
-  return e != null && typeof e === 'object' && (e.code === 112 || e.codeName === 'WriteConflict' || e.hasErrorLabel?.('TransientTransactionError') === true)
-}
-
-/**
- * Take a record for this request's transaction by writing its `updatedAt`. MongoDB lets one
- * transaction at a time write a record: a second one that tries, or one that read the record before
- * another's change was committed, is refused at once. The record stays taken until the transaction
- * commits or rolls back.
- */
-async function take(req: PayloadRequest, collection: string, id: unknown): Promise<void> {
-  let taken: unknown
-  try {
-    taken = await req.payload.db.updateOne({ collection: collection as CollectionSlug, where: { id: { equals: id as string } }, data: {}, req })
-  } catch (error) {
-    if (isWriteConflict(error)) throw new APIError(PRICE_BUSY, 409)
-    throw error
-  }
-  if (!taken) throw new APIError(PRICE_BUSY, 409)
-}
 
 /**
  * One Printify product at a time within this process. Printify replaces a product's whole variant
@@ -58,17 +35,43 @@ async function oneAtATime<T>(key: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+type PricePush = { productId: string; variantId: number; price: number }
+const keyOf = (opts: ResolvedPrintifyOptions, id: unknown) => `${opts.collections.variants}/${String(id)}`
+
+/** Reads the Printify product and writes its variant list back with one price changed. */
+async function sendPrice(opts: ResolvedPrintifyOptions, { productId, variantId, price }: PricePush): Promise<void> {
+  const client = clientOf(opts)
+  try {
+    await oneAtATime(`${opts.shopId}/${productId}`, async () => {
+      const current = await client.product(opts.shopId!, productId)
+      if (current.is_locked) throw new APIError('Printify is publishing this product; try again in a few minutes.', 409)
+      if (!current.variants.some((v) => v.id === variantId)) throw new APIError('Printify no longer has this variant.', 409)
+      // Printify replaces the variant list: send every variant, changing one price.
+      await client.updateProduct(opts.shopId!, productId, {
+        variants: current.variants.map((v) => ({ id: v.id, price: v.id === variantId ? price : v.price, is_enabled: v.is_enabled })),
+      })
+    })
+  } catch (error) {
+    if (error instanceof APIError) throw error
+    const reason = error instanceof PrintifyError ? `Printify answered ${error.status}` : (error as Error).message
+    throw new APIError(`Price not changed: ${reason}.`, 502)
+  }
+}
+
 /**
- * variants beforeChange (pushPrices): a price edited in Payload on a synced
- * variant is written to the Printify product first; if Printify refuses
- * (blocked, product locked while publishing, API error) the edit is refused
- * too, so the two never disagree. Sync writes (context.printify) skip this.
+ * variants beforeChange (pushPrices): decides whether a price edited in Payload on a synced variant
+ * may go to Printify, and holds the records it needs. Sync writes (context.printify) skip this.
  *
- * Before Printify is read or written, the edit takes the product and the variant for its
- * transaction (see `take`). Of two edits that overlap on one Printify product, the later one is
- * refused with a 409 before it sends anything, so the price Printify ends on is the one Payload
- * saves. Outside a transaction nothing can be taken, and the edit is refused unless the host set
- * `allowUnguardedSends`.
+ * Inside a transaction nothing is sent here. The edit takes the product and the variant for its
+ * transaction (see `take`) and leaves the push for `pushSavedPriceHook`, which runs after Payload
+ * has checked every field and saved the variant. So a save Payload refuses (a field that fails its
+ * check) sends nothing, and of two edits that overlap on one Printify product the later one is
+ * refused with a 409 before anything is sent.
+ *
+ * Outside a transaction nothing can be held or rolled back, and the edit is refused unless the
+ * host set `allowUnguardedSends` to exactly `true`. Then the price goes to Printify here, before
+ * the save, as it always did: a refusal by Printify still stops the save, and a save Payload
+ * refuses afterward has already reached Printify.
  */
 export const pushVariantPriceHook =
   (opts: ResolvedPrintifyOptions): CollectionBeforeChangeHook =>
@@ -93,35 +96,42 @@ export const pushVariantPriceHook =
     const productId = product?.printify?.productId
     if (!productId) return data
 
-    try {
-      await opts.beforePrintifyWrite?.({ action: 'price', doc: originalDoc, data, req })
-    } catch (error) {
-      throw new APIError(`Price not changed: ${(error as Error).message}`, 403)
+    await askBeforeWrite(req, 'Price not changed', () => opts.beforePrintifyWrite?.({ action: 'price', doc: originalDoc, data, req }))
+    const push: PricePush = { productId, variantId, price }
+    if ((await inTransaction(req)) === true) {
+      // The product first, then the variant, in every edit. From here to the commit no other
+      // transaction can save either, so this request's own save of the variant can't lose.
+      await take(req, opts.collections.products, idOf(originalDoc?.product), PRICE_BUSY)
+      await take(req, opts.collections.variants, originalDoc?.id, PRICE_BUSY)
+      pushes.set(req, keyOf(opts, originalDoc?.id), push)
+      return data
     }
-    // The product first, then the variant, in every edit. From here to the commit no other
-    // transaction can save either, so this request's own save of the variant can't lose after the push.
-    if (await inTransaction(req)) {
-      await take(req, opts.collections.products, idOf(originalDoc?.product))
-      await take(req, opts.collections.variants, originalDoc?.id)
-    } else if (!opts.allowUnguardedSends) throw new APIError(NO_TRANSACTION_PRICE, 409)
-
-    const client = clientOf(opts)
-    try {
-      await oneAtATime(`${opts.shopId}/${productId}`, async () => {
-        const current = await client.product(opts.shopId!, productId)
-        if (current.is_locked) throw new APIError('Printify is publishing this product; try again in a few minutes.', 409)
-        if (!current.variants.some((v) => v.id === variantId)) throw new APIError('Printify no longer has this variant.', 409)
-        // Printify replaces the variant list: send every variant, changing one price.
-        await client.updateProduct(opts.shopId!, productId, {
-          variants: current.variants.map((v) => ({ id: v.id, price: v.id === variantId ? price : v.price, is_enabled: v.is_enabled })),
-        })
-      })
-    } catch (error) {
-      if (error instanceof APIError) throw error
-      const reason = error instanceof PrintifyError ? `Printify answered ${error.status}` : (error as Error).message
-      throw new APIError(`Price not changed: ${reason}.`, 502)
-    }
+    if (opts.allowUnguardedSends !== true) throw new APIError(NO_TRANSACTION_PRICE, 409)
+    await sendPrice(opts, push)
     return data
+  }
+
+/**
+ * variants afterChange (pushPrices): sends the price `pushVariantPriceHook` allowed, now that
+ * Payload has checked and saved the variant inside the transaction. If Printify refuses (blocked,
+ * product locked while publishing, API error) this throws and Payload rolls the save back, so the
+ * two never disagree. It sends the price that was saved. Runs last of the plugin's hooks.
+ */
+export const pushSavedPriceHook =
+  (opts: ResolvedPrintifyOptions): CollectionAfterChangeHook =>
+  async ({ doc, previousDoc, req, context }) => {
+    const push = pushes.take<PricePush>(req, keyOf(opts, doc?.id))
+    if (!push || context.printify) return doc
+    // What was saved, in case a later hook changed it. A response narrowed by `select` may leave it out.
+    const field = `priceIn${opts.currency}`
+    const saved = doc[field]
+    const price = typeof saved === 'number' ? saved : push.price
+    // Nothing to send when the price ended up as it was: a later hook put it back, or the push was
+    // left waiting by an earlier save on this request that Payload refused.
+    if (price === previousDoc?.[field]) return doc
+    if (!Number.isInteger(price) || price <= 0) throw new APIError('Printify prices are whole cents above zero.', 400)
+    await sendPrice(opts, { ...push, price })
+    return doc
   }
 
 /** variants afterChange: keep the product's "from" price (lowest published variant) current after an edit. */

@@ -10,14 +10,16 @@ Connects a [Printify](https://printify.com) shop to a store built with Payload's
   **API** channel, `publishHandshake: true` also answers Printify's publishing events
   (`publishing_succeeded` with your product URL).
 - **Prices → Printify (optional).** With `pushPrices: true`, a price edited on a synced variant
-  in Payload is written to the Printify product first; if Printify refuses (product locked
-  while publishing, API error, your guard), the edit is refused, so the two never disagree.
-  When two price edits for one Printify product overlap, the later one is refused with a 409
-  before it sends anything, and can be tried again. Needs database transactions (see
-  [Database transactions](#database-transactions)).
+  in Payload is written to the Printify product once Payload has checked and saved the edit,
+  inside the same database transaction. If Printify refuses (product locked while publishing,
+  API error) the save is rolled back, and an edit Payload refuses sends nothing, so the two
+  agree. When two price edits for one Printify product overlap, the later one is refused with
+  a 409 before it sends anything, and can be tried again. Needs database transactions (see
+  [Database transactions](#database-transactions), which also lists what is left uncovered).
 - **Visibility, both ways.** Hidden Printify products are imported as drafts; visible ones are
   published. With `pushVisibility: true`, Publish/Unpublish on a synced product in Payload also
-  publishes/unpublishes it in Printify first (refused if Printify refuses). "Save draft" does not.
+  publishes/unpublishes it in Printify, after Payload has checked and saved the change and
+  before the transaction commits (rolled back if Printify refuses). "Save draft" does not.
 - **Orders → Printify.** When an order becomes paid (`status: processing`), its Printify items are
   sent as a Printify order (`external_id` = your order id). Orders wait in Printify for approval
   unless `sendToProduction: true`. The order is sent once and never retried. Before the create goes
@@ -181,18 +183,52 @@ works. Direct database writes (`payload.db.updateOne` and the like) skip Payload
 plugin can't check them: don't write orders that way while they may be paid.
 
 **Price pushes** (`pushPrices`) follow the same rule. A price edit that would be sent to Printify
-is refused with a 409 outside a transaction, with nothing sent and the price unchanged. Inside
-one, the edit first takes the product and the variant for its transaction, then reads and writes
-Printify, then Payload saves. MongoDB lets one transaction at a time hold a record, so when two
-edits for one Printify product overlap (the same variant, or two variants of one product) the
-later one gets a 409 saying the product was being saved, before it sends anything. Try it again
-and it goes through. Any other save of that product or variant that overlaps a price edit can be
-refused the same way, or with MongoDB's own write-conflict error. A bulk update that changes
-several variants of one product sends their prices one after another.
+is refused with a 409 outside a transaction, with nothing sent and the price unchanged. **This
+is a breaking change for hosts that pushed prices without transactions**: turn transactions on,
+or set `allowUnguardedSends: true` and accept what that section says. Inside a transaction the
+steps run in this order:
 
-What this doesn't cover: if something outside the plugin fails after the price was sent (a host
-hook that throws after the plugin's, or a commit MongoDB can't finish), Printify has the new price
-and Payload keeps the old one. Save the price again, or run a sync to take Printify's.
+1. The edit takes the product and the variant for its transaction. MongoDB lets one transaction
+   at a time hold a record, so when two edits for one Printify product overlap (the same variant,
+   or two variants of one product) the later one gets a 409 saying the product was being saved.
+   Try it again and it goes through.
+2. Payload checks every field and saves the variant. A save it refuses (a 400 for another field,
+   for example) has sent nothing to Printify.
+3. The plugin reads and writes Printify. If Printify refuses, or can't be reached, the edit gets
+   that error and the transaction is rolled back, so Payload keeps the old price.
+4. The transaction commits.
+
+**Visibility pushes** (`pushVisibility`) run the same way inside a transaction: the publish or
+unpublish takes the product, Payload checks and saves it, then Printify is told, then the
+transaction commits. A publish Payload refuses (an empty required field) sends nothing. A publish
+or unpublish that overlaps another one, or a price edit of one of the product's variants, gets a
+409 before it sends anything, and so does a price edit that overlaps a publish or unpublish.
+Visibility pushes still work without a transaction, with the gaps listed below.
+
+Any other save of a product or variant that overlaps a price or visibility push can be refused
+with MongoDB's own write-conflict error (a 500). A bulk update that changes several variants of
+one product sends their prices one after another.
+
+What is left uncovered:
+
+- **A failure after the push, outside the plugin.** The push is the last thing the plugin does
+  before the commit. If a hook that runs after the plugin's throws, or MongoDB can't finish the
+  commit, Printify has the change and Payload doesn't. Save again, or run a sync to take
+  Printify's side.
+- **A bulk update in which Printify refuses one record.** By default Payload runs a bulk update
+  (an update by query, or the admin's Edit many) in one transaction and keeps the records whose
+  hooks failed. A record whose push Printify refused is listed with its error, but its new price
+  or status is saved in Payload and Printify keeps the old one. To fix a record left this way,
+  run a sync, or save it with a different value and then the one you want. To avoid it, set
+  `bulkOperationsSingleTransaction: true` on the MongoDB adapter: each record then gets its own
+  transaction, and a refused record is rolled back alone.
+- **Without a transaction, a save Payload refuses after the push.** A visibility push outside a
+  transaction (a standalone MongoDB, `transactionOptions: false`, or `disableTransaction: true`)
+  and a price push under `allowUnguardedSends` go to Printify before Payload checks and saves the
+  record, as they did before. If Payload then refuses the save, Printify already has the change.
+  Nothing holds two of them apart either: two publishes or unpublishes at once both go out.
+- **`beforePrintifyWrite` is asked before Payload checks the record,** so it can be called for a
+  save Payload then refuses. Nothing is sent to Printify in that case.
 
 Only the MongoDB adapter is accepted for now. The Postgres and SQLite adapters haven't been tested,
 so the plugin sends nothing on them.
@@ -207,9 +243,11 @@ setting the order to `pending`, then `processing` creates no second one:
 - An order left `sending` keeps that status. After 10 minutes staff can settle it, and a resend
   records the Printify order the ledger holds.
 
-With it on, price pushes also go out without a transaction. Two price edits for one Printify
-product made at the same moment can then leave Printify and Payload with different prices, as
-nothing holds the second one back.
+With it on, price pushes also go out without a transaction, before Payload checks and saves the
+variant. Two price edits for one Printify product made at the same moment can then leave Printify
+and Payload with different prices, as nothing holds the second one back, and so can a save Payload
+refuses after the push. Only exactly `true` turns it on: any other value, such as the string
+`'true'`, leaves the requirement in place.
 
 Tested on MongoDB only. With it on, don't edit orders while they are being paid.
 
@@ -273,7 +311,9 @@ no migration. After upgrading:
 
 Staging and production usually read the same Printify shop. Pass `beforePrintifyWrite` and
 throw outside production: orders are then marked `held` and price and visibility edits are refused, while
-product sync (read-only on Printify) keeps working everywhere.
+product sync (read-only on Printify) keeps working everywhere. A refused price or visibility edit
+answers 403 with a fixed message. What you threw is written to the server log and is not shown to
+the person who made the edit.
 
 ## Who may change things in Printify
 
@@ -397,7 +437,7 @@ use a small fake Payload. `test/real-db.test.ts` runs a real Payload with the of
 and multi-tenant plugins on an in-memory MongoDB replica set (`mongodb-memory-server`, which
 downloads a MongoDB binary on first run), with and without transactions. It covers the paid-order
 hook, saves made while an order is being sent, database transactions and the send ledger, the
-refusals without transactions, settling, webhooks, two stores on one Payload, price and visibility edits whose body names another record or store, price edits that overlap, the plugin-only fields kept through REST
+refusals without transactions, settling, webhooks, two stores on one Payload, price and visibility edits whose body names another record or store, price edits that overlap, price and visibility edits that Payload or Printify refuses or that overlap each other, the plugin-only fields kept through REST
 and Local API writes, version restores and duplicates, and orders refused when a variant's link
 doesn't match its product. Nothing has been tested against Printify
 itself or on Postgres or SQLite.

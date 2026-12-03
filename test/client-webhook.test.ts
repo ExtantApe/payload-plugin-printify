@@ -3,11 +3,9 @@ import type { Config, PayloadRequest } from 'payload'
 import { describe, expect, it } from 'vitest'
 
 import { PrintifyClient, PrintifyError, printifyPlugin, registerPrintifyWebhooks, syncPrintifyShop, type PrintifyProduct } from '../src'
-import { pushVariantPriceHook } from '../src/prices'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from '../src/types'
-import { pushVisibilityHook } from '../src/visibility'
 import { webhookEndpoint } from '../src/webhook'
-import { liveTransaction } from './tx'
+import { liveTransaction, saveProduct, saveVariant } from './tx'
 
 // No test here reaches Printify: every client gets a fake fetch.
 const TOKEN = 'fake-printify-token-abc123'
@@ -306,7 +304,7 @@ describe('price and visibility pushes refuse when Printify does', () => {
   const live = liveTransaction()
   const req = { transactionID: live.transactionID, payload: { db: live.db, findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) }, query: {} } as unknown as PayloadRequest
   const price = (fetch: typeof globalThis.fetch, value: number) =>
-    pushVariantPriceHook(resolved({ apiToken: TOKEN, shopId: '1', pushPrices: true, fetch }))({ data: { priceInUSD: value }, originalDoc: variant, operation: 'update', req, context: {} } as never)
+    saveVariant(resolved({ apiToken: TOKEN, shopId: '1', pushPrices: true, fetch }), { data: { priceInUSD: value }, originalDoc: variant, req })
 
   it('refuses prices that are not whole cents above zero, without calling Printify', async () => {
     const api = recorder(() => json(product()))
@@ -324,9 +322,8 @@ describe('price and visibility pushes refuse when Printify does', () => {
 
   it('refuses a visibility change when Printify errors', async () => {
     const down = recorder((c) => (c.method === 'GET' ? json(product()) : new Response('nope', { status: 400 })))
-    const hook = pushVisibilityHook(resolved({ apiToken: TOKEN, shopId: '1', pushVisibility: true, fetch: down.fetch }))
     await expect(
-      hook({ data: { _status: 'draft' }, originalDoc: { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } }, operation: 'update', req, context: {} } as never),
+      saveProduct(resolved({ apiToken: TOKEN, shopId: '1', pushVisibility: true, fetch: down.fetch }), { data: { _status: 'draft' }, originalDoc: { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } }, req }),
     ).rejects.toMatchObject({ status: 502 })
   })
 })

@@ -318,8 +318,12 @@ describe('access.manage on price and visibility pushes', () => {
       ['price', 'u1', 'site-9'],
       ['visibility', 'u1', 'site-9'],
     ])
-    expect(seen[0]!.doc).toMatchObject({ id: 'v2', priceInUSD: 2300 })
-    expect(seen[1]!.doc).toMatchObject({ id: 'p1', _status: 'draft' })
+    expect(seen[0]!.doc).toMatchObject({ id: 'v2', priceInUSD: 2500 }) // as stored
+    expect(seen[0]!.data).toEqual({ priceInUSD: 2300 }) // what the request changes
+    expect(seen[0]!.id).toBe('v2')
+    expect(seen[1]!.doc).toMatchObject({ id: 'p1', _status: 'published' })
+    expect(seen[1]!.data).toEqual({ _status: 'draft' })
+    expect(seen[1]!.id).toBe('p1')
   })
 
   it('refuses when the site can’t be resolved and manage was not told one it accepts', async () => {
@@ -328,6 +332,94 @@ describe('access.manage on price and visibility pushes', () => {
     await expect(price({ fetch: fake.fetch, access: { manage }, tenant: { resolve: async () => { throw new Error('db down') } } })).rejects.toMatchObject({ status: 403 })
     await expect(price({ fetch: fake.fetch, access: { manage }, tenant: { resolve: async () => 'other' } })).rejects.toMatchObject({ status: 403 })
     expect(fake.sent).toEqual([])
+  })
+
+  describe('owner fields come from the stored record, never the request body', () => {
+    // The host allows only record "ok" of tenant "a". The stored record is "bad" of tenant "b".
+    const allowOk = ({ id, doc, site }: { id?: string; doc?: Record<string, any> | undefined; site: unknown }) => // eslint-disable-line @typescript-eslint/no-explicit-any
+      id === 'v-ok' && doc?.id === 'v-ok' && doc?.product === 'p-ok' && doc?.tenant === 'a' && site === 'a'
+    const storedVariant = { id: 'v-bad', product: 'p-bad', tenant: 'b', priceInUSD: 2500, printify: { variantId: 1002 } }
+    const storedProduct = { id: 'p-bad', tenant: 'b', _status: 'published', printify: { productId: 'pf-1' } }
+    const spoofs: [string, Record<string, unknown>][] = [
+      ['id', { id: 'v-ok' }],
+      ['product', { product: 'p-ok' }],
+      ['tenant', { tenant: 'a' }],
+      ['id, product and tenant together', { id: 'v-ok', product: 'p-ok', tenant: 'a' }],
+    ]
+    const options = (fetch: typeof globalThis.fetch, extra: Partial<PrintifyPluginOptions> = {}) => ({ fetch, access: { manage: allowOk as never }, tenant: { field: 'tenant', resolve: async () => 'a' }, ...extra })
+    const priceWith = (opts: Partial<PrintifyPluginOptions>, originalDoc: Record<string, unknown>, data: Record<string, unknown>) =>
+      pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, ...opts }).custom.printify)({ data: { priceInUSD: 2300, ...data }, originalDoc, operation: 'update', req, context: {} } as never)
+    const visibilityWith = (opts: Partial<PrintifyPluginOptions>, originalDoc: Record<string, unknown>, data: Record<string, unknown>) =>
+      pushVisibilityHook(configure({ apiToken: 't', shopId: '123', pushVisibility: true, ...opts }).custom.printify)({ data: { _status: 'draft', ...data }, originalDoc, operation: 'update', req: { ...req, query: {} }, context: {} } as never)
+
+    for (const [name, spoof] of spoofs) {
+      it(`refuses a price edit on an out-of-scope variant whose body spoofs ${name}, and pushes nothing`, async () => {
+        const fake = fakeAll()
+        reads.length = 0
+        await expect(priceWith(options(fake.fetch), storedVariant, spoof)).rejects.toMatchObject({ status: 403, message: expect.stringMatching(/can’t manage Printify/) })
+        expect(fake.sent).toEqual([])
+        expect(reads).toEqual([])
+      })
+      it(`refuses a publish change on an out-of-scope product whose body spoofs ${name}, and pushes nothing`, async () => {
+        const fake = fakeAll()
+        await expect(visibilityWith(options(fake.fetch), storedProduct, { id: 'p-ok', ...spoof })).rejects.toMatchObject({ status: 403 })
+        expect(fake.sent).toEqual([])
+      })
+    }
+
+    it('lets the in-scope stored record through, and hands manage the stored values with the body in data', async () => {
+      const fake = fakeAll()
+      const seen: Record<string, unknown>[] = []
+      const manage = (a: Record<string, unknown>) => (seen.push(a), true)
+      const stored = { ...storedVariant, id: 'v-ok', product: 'p-ok', tenant: 'a' }
+      await priceWith(options(fake.fetch, { access: { manage } }), stored, { id: 'v-evil', product: 'p-evil', tenant: 'evil' })
+      expect(seen[0]).toMatchObject({ id: 'v-ok', doc: { id: 'v-ok', product: 'p-ok', tenant: 'a' }, data: { id: 'v-evil', product: 'p-evil', tenant: 'evil' } })
+    })
+
+    it('hands beforePrintifyWrite the stored record too', async () => {
+      const fake = fakeAll()
+      const docs: Record<string, unknown>[] = []
+      const beforePrintifyWrite = ({ doc }: { doc: Record<string, unknown> }) => void docs.push(doc)
+      const stored = { ...storedVariant, id: 'v-ok', product: 'p-ok', tenant: 'a' }
+      await priceWith(options(fake.fetch, { access: { manage: () => true }, beforePrintifyWrite: beforePrintifyWrite as never }), stored, { tenant: 'evil' })
+      expect(docs[0]).toMatchObject({ id: 'v-ok', tenant: 'a' })
+    })
+
+    it('does not look up the product from the request body when the stored variant has none', async () => {
+      const fake = fakeAll()
+      const lookups: unknown[] = []
+      const spyReq = { user: req.user, payload: { findByID: async (a: { id: unknown }) => (lookups.push(a.id), { id: 'x' }) } } as unknown as PayloadRequest
+      const hook = pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, fetch: fake.fetch, access: { manage: () => true } }).custom.printify)
+      await hook({ data: { priceInUSD: 2300, product: 'p-evil' }, originalDoc: { id: 'v', priceInUSD: 2500, printify: { variantId: 1 } }, operation: 'update', req: spyReq, context: {} } as never)
+      expect(lookups).not.toContain('p-evil')
+    })
+  })
+
+  describe('a site that does not resolve', () => {
+    const lenient = ({ site }: { site: unknown }) => site == null || site === 'site-9' // a host written to allow when there is no site
+    for (const [name, resolve] of [
+      ['throws', async () => { throw new Error('db down') }],
+      ['returns null', async () => null],
+      ['returns undefined', async () => undefined],
+    ] as const) {
+      it(`refuses with a 403 when tenant.resolve ${name}, before manage is asked, even for a host that allows a missing site`, async () => {
+        const fake = fakeAll()
+        let asked = 0
+        const manage = (a: { site: unknown }) => (asked++, lenient(a))
+        reads.length = 0
+        await expect(price({ fetch: fake.fetch, access: { manage }, tenant: { resolve: resolve as never } })).rejects.toMatchObject({ status: 403 })
+        await expect(visibility({ fetch: fake.fetch, access: { manage }, tenant: { resolve: resolve as never } })).rejects.toMatchObject({ status: 403 })
+        expect(asked).toBe(0)
+        expect(fake.sent).toEqual([])
+        expect(reads).toEqual([])
+      })
+    }
+    it('still passes null as the site when the host has no tenant option', async () => {
+      const fake = fakeAll()
+      const seen: unknown[] = []
+      await price({ fetch: fake.fetch, access: { manage: ({ site }: { site: unknown }) => (seen.push(site), true) } })
+      expect(seen).toEqual([null])
+    })
   })
 
   it('leaves edits that push nothing alone, with no manage access at all', async () => {

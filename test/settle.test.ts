@@ -203,6 +203,20 @@ describe('settling: who may', () => {
     }
   })
 
+  it('refuses a site that throws or resolves to nothing before manage is asked, even for a host that allows a missing site', async () => {
+    for (const resolve of [async () => { throw new Error('db down') }, async () => null, async () => undefined]) {
+      let asked = 0
+      const manage = ({ site }: { site: unknown }) => (asked++, site == null || site === 'site-1')
+      const s = store({ access: { manage: manage as never }, tenant: { resolve: resolve as never } }, [unknownOrder({ tenant: 'site-1' })], { printify: [inPrintify()] })
+      const error = await refusal(settleUnknownOrder(s.payload, { order: 'ord-1', outcome: 'sent', printifyId: 'pf-order-7', req: s.req('staff') }))
+      expect(error!.status).toBe(403)
+      expect(asked).toBe(0)
+      expect(s.writes).toHaveLength(0)
+      expect(s.requests).toHaveLength(0)
+      expect(s.order().fulfillment.status).toBe('unknown')
+    }
+  })
+
   it('refuses unless the orders collection’s update access allows this order, before reading Printify or writing', async () => {
     const denials: unknown[] = [
       () => false,

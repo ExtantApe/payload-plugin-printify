@@ -60,9 +60,9 @@ export type PrintifyPluginOptions = {
    * Called right before the plugin changes anything in Printify: sending an
    * order (it costs money), pushing a price or a publish/unpublish. Throw to
    * block it. A blocked order is marked "held" with the error message; a
-   * blocked price or visibility change is refused. Use it to keep staging/test copies away from a real shop.
+   * blocked price or visibility change is refused. For a price or visibility change, `doc` is the stored record and `data` is what the request would change. Use it to keep staging/test copies away from a real shop.
    */
-  beforePrintifyWrite?: (args: { action: 'order' | 'price' | 'visibility'; doc: Record<string, unknown>; req: PayloadRequest }) => void | Promise<void>
+  beforePrintifyWrite?: (args: { action: 'order' | 'price' | 'visibility'; doc: Record<string, unknown>; data?: Record<string, unknown>; req: PayloadRequest }) => void | Promise<void>
   /**
    * Who may change anything in Printify or settle an order, on every path a person can reach: settling
    * an order whose Printify create had an unclear outcome (`settleUnknownOrder` and its endpoint), a
@@ -70,8 +70,10 @@ export type PrintifyPluginOptions = {
    * Called with `{ req, user, action, id, doc, data, site }` before the plugin reads Printify or
    * writes anything. Only a result of exactly `true` passes: a missing callback, a query, a truthy
    * value, a rejected promise or an error is a no, and nothing changes. There is no default that allows.
-   * `action` is `'settle'`, `'price'` or `'visibility'`. `doc` is the variant or product as it would be
-   * saved (not given for `'settle'`; use `id`). `site` is what `tenant.resolve` answers, or null.
+   * `action` is `'settle'`, `'price'` or `'visibility'`. `id` and `doc` are the variant or product as it is stored, and `data` is what the
+   * request would change; owner fields (id, product, tenant) always come from the stored record, never from
+   * the request body (not given for `'settle'`; use `id`, which is the order id from the URL). With `tenant`, a site that
+   * throws or resolves to nothing is refused before this is called; `site` is null only without `tenant`.
    * Settling also needs the orders collection's own `update` access for that order (see the README).
    * Writes the plugin makes itself (the sync, webhooks, sending a paid order) don't call it.
    */

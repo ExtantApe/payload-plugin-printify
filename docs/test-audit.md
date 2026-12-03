@@ -2,6 +2,28 @@
 
 Newest first.
 
+## 2026-12-02: security review of the manage check
+
+Suite: 200 tests in 6 files. Printify is a fake `fetch`; real-database tests use the in-memory MongoDB replica set.
+
+| Promise | Tests |
+| --- | --- |
+| `manage` is asked about the stored record. A body that spoofs `id`, `product` or `tenant` (each alone, and together) on an out-of-scope variant or product is refused with a 403 and the reason, and nothing is saved or pushed | `plugin.test.ts` "owner fields come from the stored record, never the request body" (price and publish, four spoofs each); `real-db.test.ts` "refuses a price edit or publish change on an out-of-scope record whose body names an in-scope one…" (REST, the exact probe and each field alone, price unchanged, product unchanged, status unchanged, no Printify call, the in-scope record still passes); "…on store B's record when the body claims store A…" (multi-tenant, spoofed `tenant`) |
+| `manage` and `beforePrintifyWrite` get the stored `doc`, and the body only in `data` | `plugin.test.ts` "lets the in-scope stored record through…", "hands beforePrintifyWrite the stored record too", "allows both when manage answers exactly true…" |
+| The product for the Printify lookup comes from the stored variant, never the body | `plugin.test.ts` "does not look up the product from the request body…" |
+| A `tenant.resolve` that throws, answers `null` or `undefined` refuses before `manage` is asked, even for a host that allows a missing site; with no `tenant` option `site` is null | `plugin.test.ts` "a site that does not resolve"; `settle.test.ts` "refuses a site that throws or resolves to nothing before manage is asked…" |
+| Settle's `id` is the URL's, not the body's | `real-db.test.ts` "asks manage about the order id in the settle URL, not one in the body" |
+
+### Test-suite fixes
+
+- `real-db.test.ts` clean-up: the stores and the server are stopped and the one folder the file made is removed pass or fail, with its own hook timeout and a check that the folder is gone. It deletes only the path it recorded creating. Folders left by earlier runs, before this fix, are not touched.
+- The race tests ("keeps the Printify record when a save that read the order before a send lands after it", and its no-transactions twin) paused the slow save with a timer and paid the order 50 ms later. The first admin login for that request could take longer than that, so the pay could land before the slow save had read the order, and then nothing conflicted (a 200 instead of a refusal). The slow save now signals when it has read the order and waits for a release, and the test pays the order in between.
+
+### Gaps skipped
+
+- `tenant.resolve` answering a wrong but non-empty site is the host's own decision; `manage` is asked with it.
+- GraphQL and the admin UI in a browser, as before.
+
 ## 2026-12-02: who may change things in Printify, and refusing locked writes
 
 Suite: 181 tests in 6 files. Printify is a fake `fetch`; real-database tests use the in-memory MongoDB replica set.

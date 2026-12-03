@@ -221,13 +221,17 @@ const nestedHostBefore = async ({ req, context, operation, originalDoc, data }: 
 }
 
 /**
- * A host beforeChange hook on orders that takes `slowHost.ms` over a save setting the customer email
- * to `slowHost.email`, as a slow host hook or a slow admin save would. The save has read the order
- * before it waits.
+ * A host beforeChange hook on orders that pauses a save setting the customer email to
+ * `slowHost.email` until `slowHost.release` settles, as a slow host hook or a slow admin save would.
+ * The save has read the order before it pauses, and `slowHost.reached` says so.
  */
-const slowHost = { email: null as string | null, ms: 0 }
+const slowHost = { email: null as string | null, reached: null as null | (() => void), release: null as null | Promise<void> }
 const slowHostBefore = async ({ data }: { data: Doc }) => {
-  if (slowHost.email && data.customerEmail === slowHost.email) await new Promise((r) => setTimeout(r, slowHost.ms))
+  if (slowHost.email && data.customerEmail === slowHost.email) {
+    // Tell the test the save has read the order and is waiting, then wait until the test lets it go.
+    slowHost.reached?.()
+    await slowHost.release
+  }
   return data
 }
 
@@ -349,11 +353,20 @@ beforeAll(async () => {
   item = await stocked(one, null, product('pf-prod-1', 1001, 'Test Mug'))
 }, 120_000)
 
+// Stops everything this file started, pass or fail: each store's connection, then the MongoDB
+// server, then the one folder this file made for it (`dbPath`, recorded when it was created).
+// Each step runs even if an earlier one throws, and nothing else is deleted. The default 10 s hook
+// timeout is too short for four stores and a server, so this has its own.
 afterAll(async () => {
-  for (const s of [one, many, bare, cat].filter(Boolean)) await s.payload.destroy()
-  await mongo?.stop({ doCleanup: true, force: true })
-  if (dbPath && existsSync(dbPath)) rmSync(dbPath, { recursive: true, force: true })
-})
+  try {
+    await Promise.allSettled([one, many, bare, cat].filter(Boolean).map((s) => s.payload.destroy()))
+    await mongo?.stop({ doCleanup: true, force: true }).catch(() => undefined)
+  } finally {
+    if (dbPath && existsSync(dbPath)) rmSync(dbPath, { recursive: true, force: true })
+  }
+  // Self-audit: the folder this file made is gone.
+  if (dbPath && existsSync(dbPath)) throw new Error('the test database folder was not removed')
+}, 120_000)
 
 describe('the paid-order hook, on a real database', () => {
   it('sends a paid order to Printify once, with the synced Printify ids, and records it', async () => {
@@ -397,16 +410,23 @@ describe('the paid-order hook, on a real database', () => {
       const o = await order(one, item)
       const before = creates(one.printify).length
       slowHost.email = `slow${round}@example.com`
-      slowHost.ms = 300
+      let letGo!: () => void
+      slowHost.release = new Promise<void>((r) => (letGo = r))
+      const reached = new Promise<void>((r) => (slowHost.reached = r))
       try {
         const slow = rest(one, `/orders/${o.id}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ customerEmail: slowHost.email }) })
-        await new Promise((r) => setTimeout(r, 50))
+        // Wait until the slow save has read the order and is paused, then pay it, then let the slow save go.
+        await reached
         await pay(one, o.id)
+        letGo()
         const answer = await slow
         // The older save is refused inside its transaction instead of writing its copy back.
         expect(answer.status).toBeGreaterThanOrEqual(400)
       } finally {
+        letGo()
         slowHost.email = null
+        slowHost.reached = null
+        slowHost.release = null
       }
       const doc = await get(one, o.id)
       expect(doc.fulfillment).toMatchObject({ externalId: `pf-order-${before + 1}`, status: 'on-hold' })
@@ -851,6 +871,21 @@ const versionsOf = async (s: Store, collection: 'orders' | 'products', id: unkno
 const productDoc = (s: Store, id: unknown) => s.payload.findByID({ collection: 'products', id: id as string, depth: 0, draft: true }) as Promise<Doc>
 const variantDoc = (s: Store, id: unknown) => s.payload.findByID({ collection: 'variants', id: id as string, depth: 0, draft: true }) as Promise<Doc>
 
+/** Runs `fn` with pushes on and `manage` as the host's answer, then puts the options back. */
+async function withManage<T>(s: Store, manage: (args: Doc) => unknown, fn: () => Promise<T>): Promise<T> {
+  const saved = { prices: s.opts.pushPrices, visibility: s.opts.pushVisibility, access: s.opts.access }
+  s.opts.access = { manage: manage as never }
+  s.opts.pushPrices = true
+  s.opts.pushVisibility = true
+  try {
+    return await fn()
+  } finally {
+    s.opts.pushPrices = saved.prices
+    s.opts.pushVisibility = saved.visibility
+    s.opts.access = saved.access
+  }
+}
+
 describe('the Printify fields are kept on every write but the plugin’s own, on a real database', () => {
   beforeAll(async () => {
     cat = await boot(mongo, 'printify-catalog', null, { catalog: true })
@@ -1065,6 +1100,73 @@ describe('the Printify fields are kept on every write but the plugin’s own, on
     }
   })
 
+  it('refuses a price edit or publish change on an out-of-scope record whose body names an in-scope one, and changes and pushes nothing', async () => {
+    const bad = await stocked(cat, null, product('pf-cat-spoof-a', 5020, 'Catalog Out Of Scope'))
+    const ok = await stocked(cat, null, product('pf-cat-spoof-b', 5021, 'Catalog In Scope'))
+    for (const [id, v] of [['pf-cat-spoof-a', 5020], ['pf-cat-spoof-b', 5021]] as const) cat.printify.state.products.set(id, { ...product(id, v, 'Spoof'), is_locked: false })
+    // The host allows only the in-scope store: the variant, its product and the product itself.
+    const inScope = new Set([ok.variant, ok.product].map(String))
+    const seen: Doc[] = []
+    const manage = ({ id, doc, action }: Doc) => {
+      seen.push({ id, doc, action })
+      return inScope.has(String(id)) && inScope.has(String(doc?.id)) && (action === 'visibility' || inScope.has(String(doc?.product?.id ?? doc?.product)))
+    }
+    await withManage(cat, manage, async () => {
+      const priceBefore = (await variantDoc(cat, bad.variant)).priceInUSD
+      const productBefore = String((await variantDoc(cat, bad.variant)).product)
+      const before = cat.printify.calls.length
+      const spoofs: Doc[] = [
+        { id: ok.variant, product: ok.product, tenant: 'evil' }, // the exact probe
+        { id: ok.variant },
+        { product: ok.product },
+        { tenant: 'evil' },
+      ]
+      for (const spoof of spoofs) {
+        seen.length = 0
+        const res = await rest(cat, `/variants/${bad.variant}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ ...spoof, priceInUSD: 1900 }) })
+        expect(res.status, JSON.stringify(spoof)).toBe(403)
+        expect(JSON.stringify(res.body)).toMatch(/can’t manage Printify/)
+        // manage was asked about the stored record, whatever the body said.
+        expect(String(seen[0]!.id)).toBe(bad.variant)
+        expect(String(seen[0]!.doc.id)).toBe(bad.variant)
+        expect(String(seen[0]!.doc.product?.id ?? seen[0]!.doc.product)).toBe(bad.product)
+        const after = await variantDoc(cat, bad.variant)
+        expect(after.priceInUSD).toBe(priceBefore)
+        expect(String(after.product)).toBe(productBefore)
+        expect(cat.printify.calls.length).toBe(before)
+      }
+      // The same for a publish change: the product is out of scope, the body names the in-scope one.
+      for (const spoof of [{ id: ok.product, tenant: 'evil' }, { id: ok.product }, { tenant: 'evil' }] as Doc[]) {
+        seen.length = 0
+        const res = await rest(cat, `/products/${bad.product}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ ...spoof, _status: 'draft' }) })
+        expect(res.status, JSON.stringify(spoof)).toBe(403)
+        expect(JSON.stringify(res.body)).toMatch(/can’t manage Printify/)
+        expect(String(seen[0]!.id)).toBe(bad.product)
+        expect((await productDoc(cat, bad.product))._status).toBe('published')
+        expect(cat.printify.calls.length).toBe(before)
+      }
+      // The in-scope record itself still goes through.
+      const good = await rest(cat, `/variants/${ok.variant}`, { method: 'PATCH', user: 'editor', body: JSON.stringify({ priceInUSD: 1900 }) })
+      expect(good.status).toBe(200)
+      expect((await variantDoc(cat, ok.variant)).priceInUSD).toBe(1900)
+      expect(cat.printify.calls.slice(before).some((c) => c.method === 'PUT' && c.path.includes('pf-cat-spoof-b'))).toBe(true)
+    })
+  })
+
+  it('asks manage about the order id in the settle URL, not one in the body', async () => {
+    const u = await unknownOrder(cat, catItem)
+    const other = await unknownOrder(cat, catItem)
+    const seen: Doc[] = []
+    await withManage(cat, (args) => (seen.push(args), false), async () => {
+      const res = await settleOver(cat, u.id, 'admin', { outcome: 'resend', id: other.id, order: other.id, tenant: 'evil' })
+      expect(res.status).toBe(403)
+    })
+    expect(seen.map((a) => String(a.id))).toEqual([String(u.id)])
+    expect(seen[0]!.doc).toBeUndefined()
+    expect((await fulfillmentOf(cat, u.id)).status).toBe('unknown')
+    expect((await fulfillmentOf(cat, other.id)).status).toBe('unknown')
+  })
+
   it('starts a duplicated product or variant unlinked, and keeps the link through a version restore', async () => {
     const src = await stocked(cat, null, product('pf-cat-dup', 5006, 'Catalog Dup'))
     const pdup = await rest(cat, `/products/${src.product}/duplicate`, { user: 'admin', body: '{}' })
@@ -1259,6 +1361,28 @@ describe('tenancy, with Payload’s multi-tenant plugin', () => {
 
   const tenantOf = (d: Doc) => String(d.tenant?.id ?? d.tenant)
 
+  it('refuses a price edit or publish change on store B’s record when the body claims store A, and changes nothing', async () => {
+    const saved = many.opts.access
+    many.printify.state.products.set('pf-prod-b', { ...product('pf-prod-b', 3001, 'Store B Mug'), is_locked: false })
+    // The host allows a record only when its stored tenant is the site this request resolves to (store A).
+    const sameSite = ({ doc, site }: Doc) => String(doc?.tenant?.id ?? doc?.tenant) === String(site)
+    try {
+      await withManage(many, sameSite, async () => {
+        const before = many.printify.calls.length
+        const priceBefore = (await variantDoc(many, itemB.variant)).priceInUSD
+        const res = await rest(many, `/variants/${itemB.variant}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ tenant: tenantA, priceInUSD: 1900 }) })
+        expect(res.status).toBe(403)
+        expect((await variantDoc(many, itemB.variant)).priceInUSD).toBe(priceBefore)
+        const hide = await rest(many, `/products/${itemB.product}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ tenant: tenantA, _status: 'draft' }) })
+        expect(hide.status).toBe(403)
+        expect((await productDoc(many, itemB.product))._status).toBe('published')
+        expect(many.printify.calls.length).toBe(before)
+      })
+    } finally {
+      many.opts.access = saved
+    }
+  })
+
   it('syncs into the owning store only', async () => {
     const products = (await many.payload.find({ collection: 'products', depth: 0, draft: true, limit: 10 })).docs as Doc[]
     expect(products.map((p) => [p.printify.productId, tenantOf(p)]).sort()).toEqual([
@@ -1450,16 +1574,22 @@ describe('without database transactions', () => {
       const o = await order(bare, bareItem)
       const before = creates(bare.printify).length
       slowHost.email = 'slow-bare@example.com'
-      slowHost.ms = 300
+      let letGo!: () => void
+      slowHost.release = new Promise<void>((r) => (letGo = r))
+      const reached = new Promise<void>((r) => (slowHost.reached = r))
       try {
         await unguarded(async () => {
           const slow = rest(bare, `/orders/${o.id}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ customerEmail: slowHost.email }) })
-          await new Promise((r) => setTimeout(r, 50))
+          await reached // the slow save has read the order and is paused
           await pay(bare, o.id)
+          letGo()
           await slow
         })
       } finally {
+        letGo()
         slowHost.email = null
+        slowHost.reached = null
+        slowHost.release = null
       }
       expect(creates(bare.printify).length).toBe(before + 1)
       // The save may have written back the order as it was mid-send. Pending then processing creates

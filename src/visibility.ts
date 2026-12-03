@@ -25,9 +25,9 @@ export const pushVisibilityHook =
     const was = originalDoc?._status === 'published'
     if ((next === 'published') === was) return data
 
-    if (!(await mayManage(opts, { req, action: 'visibility', doc: { ...originalDoc, ...data } }))) throw new APIError(`Not changed: ${NOT_MANAGER}`, 403)
+    if (!(await mayManage(opts, { req, action: 'visibility', id: originalDoc?.id, doc: originalDoc, data }))) throw new APIError(`Not changed: ${NOT_MANAGER}`, 403)
     try {
-      await opts.beforePrintifyWrite?.({ action: 'visibility', doc: { ...originalDoc, ...data }, req })
+      await opts.beforePrintifyWrite?.({ action: 'visibility', doc: originalDoc, data, req })
     } catch (error) {
       throw new APIError(`${next === 'published' ? 'Not published' : 'Not unpublished'}: ${(error as Error).message}`, 403)
     }

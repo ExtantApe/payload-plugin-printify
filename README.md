@@ -262,9 +262,20 @@ anything but exactly `true` refuses with a 403 and changes nothing:
 
 | `action` | Path | What `doc` holds |
 |---|---|---|
-| `price` | a variant's price edited in the admin, REST or the Local API, when `pushPrices` is on | the variant as it would be saved |
-| `visibility` | a product published or unpublished the same ways, when `pushVisibility` is on | the product as it would be saved |
-| `settle` | `settleUnknownOrder` and `POST /api/printify/orders/:id/settle` | not given; use `id` and `data` |
+| `price` | a variant's price edited in the admin, REST or the Local API, when `pushPrices` is on | the variant as stored; `data` holds the edit |
+| `visibility` | a product published or unpublished the same ways, when `pushVisibility` is on | the product as stored; `data` holds the edit |
+| `settle` | `settleUnknownOrder` and `POST /api/printify/orders/:id/settle` | not given; `id` is the order id from the URL |
+
+`id` and `doc` always come from the stored record, never from the request body. A body that sends
+another `id`, `product` or `tenant` shows up only in `data`, which describes what the request wants
+to change and says nothing about who owns the record. Decide on `id`, `doc` and `site`. Settling
+passes the order id from the URL and no `doc`: the orders collection's own `update` access is what
+checks the stored order. `beforePrintifyWrite` gets the same stored `doc` and the edit in `data` for
+price and visibility changes.
+
+With `tenant` set, a site that throws or resolves to `null`, `undefined` or an empty string is a 403
+before `access.manage` is asked, so a host that treats a missing site as allowed is not reached.
+`site` is `null` only when no `tenant` option is set.
 
 There is no default that allows. **With no `access.manage`, price and visibility pushes are
 refused, and so is settling.** Edits that push nothing (pushes off, an unchanged price, a draft
@@ -323,7 +334,7 @@ What a host must set up:
 
 - **`access.manage`**: only requests it answers exactly `true` for may settle. It is called with
   `{ req, user, action: 'settle', id, data, site }`, where `site` is what `tenant.resolve` answers
-  (null without one, or when it fails). A query, any other truthy value, a rejected promise or an
+  (null without a `tenant` option; with one, a site that fails or answers nothing is a 403 before this is called). A query, any other truthy value, a rejected promise or an
   error is a no. With no `access.manage`, nobody can. The same callback is asked on every other
   path a person can reach that changes Printify (next section).
 - **The orders collection's `update` access** must also allow that person that order. Settling
@@ -365,7 +376,7 @@ use a small fake Payload. `test/real-db.test.ts` runs a real Payload with the of
 and multi-tenant plugins on an in-memory MongoDB replica set (`mongodb-memory-server`, which
 downloads a MongoDB binary on first run), with and without transactions. It covers the paid-order
 hook, saves made while an order is being sent, database transactions and the send ledger, the
-refusals without transactions, settling, webhooks, two stores on one Payload, the plugin-only fields kept through REST
+refusals without transactions, settling, webhooks, two stores on one Payload, price and visibility edits whose body names another record or store, the plugin-only fields kept through REST
 and Local API writes, version restores and duplicates, and orders refused when a variant's link
 doesn't match its product. Nothing has been tested against Printify
 itself or on Postgres or SQLite.

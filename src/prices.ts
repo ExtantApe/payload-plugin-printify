@@ -25,11 +25,11 @@ export const pushVariantPriceHook =
     if (variantId == null || typeof price !== 'number' || price === originalDoc?.[field]) return data
     if (!Number.isInteger(price) || price <= 0) throw new APIError('Printify prices are whole cents above zero.', 400)
 
-    if (!(await mayManage(opts, { req, action: 'price', doc: { ...originalDoc, ...data } }))) throw new APIError(`Price not changed: ${NOT_MANAGER}`, 403)
+    if (!(await mayManage(opts, { req, action: 'price', id: originalDoc?.id, doc: originalDoc, data }))) throw new APIError(`Price not changed: ${NOT_MANAGER}`, 403)
 
     const product = (await req.payload.findByID({
       collection: opts.collections.products as CollectionSlug,
-      id: idOf(originalDoc?.product ?? data.product),
+      id: idOf(originalDoc?.product),
       depth: 0,
       draft: true,
       req,
@@ -39,7 +39,7 @@ export const pushVariantPriceHook =
     if (!productId) return data
 
     try {
-      await opts.beforePrintifyWrite?.({ action: 'price', doc: { ...originalDoc, ...data }, req })
+      await opts.beforePrintifyWrite?.({ action: 'price', doc: originalDoc, data, req })
     } catch (error) {
       throw new APIError(`Price not changed: ${(error as Error).message}`, 403)
     }

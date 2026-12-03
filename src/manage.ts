@@ -9,6 +9,11 @@ export const NOT_MANAGER = 'You can’t manage Printify here.'
  * Asks the host's `access.manage` whether this request may do `action`. Only an answer of exactly
  * `true` allows it. A missing callback, an error, a query, a promise that rejects and any other
  * value all refuse. Called before the plugin reads Printify or writes anything for that action.
+ *
+ * `id` and `doc` are the stored record, never values from the request body: the caller passes the
+ * stored document (`originalDoc`) and its id. `data` is what the request would change and is not to
+ * be trusted for who owns the record. When the host runs several sites (`tenant`), a site that
+ * throws or resolves to nothing refuses here, before the callback is asked.
  */
 export async function mayManage(
   opts: Pick<ResolvedPrintifyOptions, 'access' | 'tenant'>,
@@ -17,16 +22,20 @@ export async function mayManage(
   const manage = opts.access?.manage
   if (typeof manage !== 'function') return false
   try {
-    // The site the store belongs to, when the host runs several. A site that can't be found is passed as null.
+    // The site the store belongs to, when the host runs several. A site that can't be found refuses.
     let site: number | string | null = null
-    if (opts.tenant) site = await opts.tenant.resolve(args.req.payload).catch(() => null)
+    if (opts.tenant) {
+      const resolved = await opts.tenant.resolve(args.req.payload)
+      if (resolved == null || resolved === '') return false
+      site = resolved
+    }
     const answer = await manage({
       req: args.req,
       user: args.req.user ?? null,
       action: args.action,
-      id: args.id ?? (args.doc?.id as number | string | undefined),
-      doc: args.doc,
-      data: args.data,
+      id: args.id ?? undefined,
+      doc: args.doc ? { ...args.doc } : undefined,
+      data: args.data ? { ...args.data } : undefined,
       site,
     } as never)
     return answer === true

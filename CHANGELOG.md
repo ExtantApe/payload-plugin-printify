@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 (2026-12-03)
+
+**Security release: yes. Host action: required.** 0.4.1 carries the same changes as 0.4.0, so the action is the same: set `access.manage` before upgrading (see 0.4.0 below). Version 0.4.0 was tagged but never reached npm, so upgrade from 0.3.0 straight to 0.4.1.
+
+Nothing in the package changed from 0.4.0. Only the version number moved, because a pushed tag is never moved.
+
 ## 0.4.0 (2026-12-03)
 
 **Security release: yes. Host action: required.** Breaking for hosts that push prices or visibility: set `access.manage` before upgrading (see below). Price pushes also need database transactions now, and bulk price and visibility edits are refused.

@@ -40,3 +40,19 @@ export function fakeTransactions() {
     },
   }
 }
+
+/**
+ * What a price push needs from its request: a live transaction, and a database that lets it take
+ * the product and the variant. `taken` lists what was taken, in order. `refuse` replaces the answer
+ * for one collection: return null for a record that is gone, or throw as MongoDB would.
+ */
+export function liveTransaction(refuse: Record<string, (() => unknown) | undefined> = {}) {
+  const tx = fakeTransactions()
+  const taken: string[] = []
+  const updateOne = async ({ collection, where }: { collection: string; where: { id: { equals: unknown } } }) => {
+    if (refuse[collection]) return refuse[collection]()
+    taken.push(`${collection} ${String(where.id.equals)}`)
+    return { id: where.id.equals }
+  }
+  return { transactionID: tx.live(), db: { ...tx.db, updateOne }, taken }
+}

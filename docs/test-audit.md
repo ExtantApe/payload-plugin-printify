@@ -2,6 +2,28 @@
 
 Newest first.
 
+## 2026-12-02: price edits that overlap
+
+Suite: 212 tests in 6 files. Printify is a fake `fetch` that now keeps the variant list it is sent, so a test can read the price Printify ends on. Real-database tests use the in-memory MongoDB replica set.
+
+| Promise | Tests |
+| --- | --- |
+| Of two edits of one variant that overlap, one is saved and the other gets a 409 with the reason, having sent nothing; the stored price and the price Printify holds are the same | `real-db.test.ts` "answers 200 and 409 to two edits of one variant at once…" (REST, six rounds, the first edit held between its Printify read and its push on even rounds and between its push and its commit on odd rounds); "keeps Payload and Printify the same when two edits of one variant are sent together, with nothing held" (eight rounds, never a 500, only saved edits were sent) |
+| An edit of another variant of the same product during a push is refused, and neither price is lost at Printify | `real-db.test.ts` "refuses an edit of another variant of the same product while one is being pushed…" (three rounds, the refused variant unchanged, the retry saved, both prices at Printify) |
+| A bulk update of several variants of one product sends every price | `real-db.test.ts` "pushes both prices when one bulk update changes two variants of a product at once" (each push delayed between read and write); `plugin.test.ts` "sends one at a time for one Printify product…" |
+| The product, then the variant, are taken before Printify is read | `plugin.test.ts` "takes the product, then the variant, before it reads Printify" |
+| A write conflict, a transaction MongoDB has aborted, or a record that is gone is a 409 before Printify is read; other database errors pass through and send nothing | `plugin.test.ts` "refuses with a 409, before reading Printify, when another save holds the product or the variant" (five cases); "passes on any other database error…" |
+| Outside a live transaction a pushed price edit is a 409, nothing is sent and the price is unchanged; `allowUnguardedSends` lets it through | `plugin.test.ts` "refuses a price edit outside a live transaction…" (no transaction, a finished one, a database without them); "pushes outside a transaction when the host set allowUnguardedSends…"; `real-db.test.ts` "refuses a price edit made outside a transaction, sends nothing and keeps the price" (`disableTransaction: true`); "without database transactions" "refuses a pushed price edit with a 409, sends nothing and keeps the price, until allowUnguardedSends is on" (REST, a database with transactions off) |
+
+The four overlap tests fail on the code before this fix: the held edit answers 500 after its push, the unheld pair shows a 500, the other-variant edit answers 200, and the bulk update leaves one price behind at Printify. The group was run 20 times on its own, passing each time.
+
+### Gaps skipped
+
+- A failure outside the plugin after the push (a host hook that throws later, or a commit that fails). The plugin has no hook after the commit, so it can't put the old price back; the README says so.
+- Two overlapping edits under `allowUnguardedSends` with no transaction: nothing protects them, and the README says so.
+- A price edit overlapping a sync or a non-price save of the same record: one of the two is refused by MongoDB, as before. Not raced here.
+- GraphQL and the admin UI in a browser, as before.
+
 ## 2026-12-02: security review of the manage check
 
 Suite: 200 tests in 6 files. Printify is a fake `fetch`; real-database tests use the in-memory MongoDB replica set.

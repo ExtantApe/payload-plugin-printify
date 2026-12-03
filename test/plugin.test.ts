@@ -8,7 +8,7 @@ import { pushVariantPriceHook } from '../src/prices'
 import { pushVisibilityHook } from '../src/visibility'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from '../src/types'
 import { webhookEndpoint } from '../src/webhook'
-import { fakeTransactions } from './tx'
+import { fakeTransactions, liveTransaction } from './tx'
 
 const NOT_YES: [string, unknown][] = [
   ['no callback', undefined],
@@ -179,13 +179,93 @@ describe('config', () => {
 
 describe('price push', () => {
   const variant = { id: 'v2', product: 'p1', priceInUSD: 2500, printify: { variantId: 1002 } }
-  const req = {
-    payload: { findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) },
-  } as unknown as PayloadRequest
-  const run = (options: PrintifyPluginOptions, price: number, context: Record<string, unknown> = {}) => {
+  const reqWith = (live: { transactionID?: string; db: Record<string, unknown> }) =>
+    ({ transactionID: live.transactionID, payload: { db: live.db, findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) } }) as unknown as PayloadRequest
+  const req = reqWith(liveTransaction())
+  const run = (options: PrintifyPluginOptions, price: number, context: Record<string, unknown> = {}, on: PayloadRequest = req) => {
     const hook = pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, ...options }).custom.printify)
-    return hook({ data: { priceInUSD: price }, originalDoc: variant, operation: 'update', req, context } as never)
+    return hook({ data: { priceInUSD: price }, originalDoc: variant, operation: 'update', req: on, context } as never)
   }
+
+  it('takes the product, then the variant, before it reads Printify', async () => {
+    const live = liveTransaction()
+    const fake = fakePrintify(tee())
+    const seen: string[][] = []
+    const fetch = ((...args: Parameters<typeof globalThis.fetch>) => (seen.push([...live.taken]), fake.fetch(...args))) as typeof globalThis.fetch
+    await expect(run({ fetch }, 2300, {}, reqWith(live))).resolves.toEqual({ priceInUSD: 2300 })
+    expect(live.taken).toEqual(['products p1', 'variants v2'])
+    expect(seen.length).toBeGreaterThanOrEqual(2)
+    for (const taken of seen) expect(taken).toEqual(['products p1', 'variants v2'])
+  })
+
+  it('refuses with a 409, before reading Printify, when another save holds the product or the variant', async () => {
+    const conflict = () => {
+      throw Object.assign(new Error('Write conflict during plan execution'), { code: 112, codeName: 'WriteConflict' })
+    }
+    const labeled = () => {
+      throw Object.assign(new Error('aborted'), { hasErrorLabel: (l: string) => l === 'TransientTransactionError' })
+    }
+    for (const refuse of [{ products: conflict }, { variants: conflict }, { variants: labeled }, { products: () => null }, { variants: () => null }]) {
+      const calls: unknown[] = []
+      const fetch = ((...args: Parameters<typeof globalThis.fetch>) => (calls.push(args[0]), fakePrintify(tee()).fetch(...args))) as typeof globalThis.fetch
+      const attempt = run({ fetch }, 2300, {}, reqWith(liveTransaction(refuse)))
+      await expect(attempt).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/being saved by someone else at the same moment/) })
+      expect(calls).toEqual([])
+    }
+  })
+
+  it('passes on any other database error from taking a record, and sends nothing', async () => {
+    const calls: unknown[] = []
+    const fetch = ((...args: Parameters<typeof globalThis.fetch>) => (calls.push(args[0]), fakePrintify(tee()).fetch(...args))) as typeof globalThis.fetch
+    const live = liveTransaction({
+      products: () => {
+        throw new Error('connection lost')
+      },
+    })
+    await expect(run({ fetch }, 2300, {}, reqWith(live))).rejects.toThrow('connection lost')
+    expect(calls).toEqual([])
+  })
+
+  it('refuses a price edit outside a live transaction with a 409, and sends nothing', async () => {
+    const live = liveTransaction()
+    const calls: unknown[] = []
+    const fetch = ((...args: Parameters<typeof globalThis.fetch>) => (calls.push(args[0]), fakePrintify(tee()).fetch(...args))) as typeof globalThis.fetch
+    for (const on of [reqWith({ db: live.db }), reqWith({ db: live.db, transactionID: 'gone' }), reqWith({ db: { ...live.db, transactionOptions: undefined }, transactionID: live.transactionID })])
+      await expect(run({ fetch }, 2300, {}, on)).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/needs a database transaction/) })
+    expect(calls).toEqual([])
+    expect(live.taken).toEqual([])
+  })
+
+  it('pushes outside a transaction when the host set allowUnguardedSends, taking nothing', async () => {
+    const live = liveTransaction()
+    const fake = fakePrintify(tee())
+    await expect(run({ fetch: fake.fetch, allowUnguardedSends: true }, 2300, {}, reqWith({ db: live.db }))).resolves.toEqual({ priceInUSD: 2300 })
+    expect(fake.puts).toHaveLength(1)
+    expect(live.taken).toEqual([])
+  })
+
+  it('sends one at a time for one Printify product, so two pushes at once keep both prices', async () => {
+    // A Printify that holds the product and takes a moment to answer, as the real one does.
+    const held = tee()
+    const fetch = (async (_url: string, init?: RequestInit) => {
+      await new Promise((r) => setTimeout(r, 10))
+      if (init?.method === 'PUT') {
+        const sent = (JSON.parse(String(init.body)) as { variants: { id: number; price: number }[] }).variants
+        held.variants = held.variants.map((v) => ({ ...v, price: sent.find((s) => s.id === v.id)!.price }))
+        return Response.json({})
+      }
+      return Response.json(structuredClone(held))
+    }) as typeof globalThis.fetch
+    const hook = pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, fetch }).custom.printify)
+    const otherId = held.variants.find((v) => v.id !== 1002)!.id
+    const other = { id: 'v1', product: 'p1', priceInUSD: 2500, printify: { variantId: otherId } }
+    await Promise.all([
+      hook({ data: { priceInUSD: 2300 }, originalDoc: variant, operation: 'update', req, context: {} } as never),
+      hook({ data: { priceInUSD: 2700 }, originalDoc: other, operation: 'update', req, context: {} } as never),
+    ])
+    expect(held.variants.find((v) => v.id === 1002)!.price).toBe(2300)
+    expect(held.variants.find((v) => v.id === otherId)!.price).toBe(2700)
+  })
 
   it('sends every variant with the one price changed', async () => {
     const fake = fakePrintify(tee())
@@ -262,9 +342,11 @@ describe('access.manage on price and visibility pushes', () => {
   const variant = { id: 'v2', product: 'p1', priceInUSD: 2500, printify: { variantId: 1002 } }
   const product = { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } }
   const reads: string[] = []
+  const live = liveTransaction()
   const req = {
     user: { id: 'u1', role: 'staff' },
-    payload: { findByID: async () => (reads.push('findByID'), { id: 'p1', printify: { productId: 'pf-1' } }) },
+    payload: { db: live.db, findByID: async () => (reads.push('findByID'), { id: 'p1', printify: { productId: 'pf-1' } }) },
+    transactionID: live.transactionID,
   } as unknown as PayloadRequest
   const price = (options: Partial<PrintifyPluginOptions>) =>
     pushVariantPriceHook(configure({ apiToken: 't', shopId: '123', pushPrices: true, access: undefined, ...options }).custom.printify)({

@@ -25,7 +25,9 @@ export type PrintifyPluginOptions = {
   /**
    * Price edits made in Payload (on a synced variant) are written back to the
    * Printify product, so both stay the same. Default false: Printify's prices
-   * win and edits are overwritten by the next sync.
+   * win and edits are overwritten by the next sync. A pushed edit needs a
+   * database transaction (see `allowUnguardedSends`); of two that overlap on
+   * one Printify product, the later is refused with a 409 before it sends anything.
    */
   pushPrices?: boolean
   /**
@@ -91,7 +93,9 @@ export type PrintifyPluginOptions = {
    * Payload's `transactionOptions` left on), refuses order updates made outside one, and on any other
    * database sends nothing. Turning this on drops that guarantee: an order saved by anyone while it
    * is being sent can lose its Printify record, and setting it back to pending, then to processing,
-   * can then create a second Printify order. See the README before turning it on.
+   * can then create a second Printify order. Price pushes also go out without a transaction, so two
+   * price edits for one product at the same moment can leave Printify and Payload with different
+   * prices. See the README before turning it on.
    */
   allowUnguardedSends?: boolean
   /** Settling orders whose Printify create had an unclear outcome. */

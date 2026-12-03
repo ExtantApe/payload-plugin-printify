@@ -36,6 +36,11 @@ function fakePrintify() {
     list: null as null | (() => Response),
     /** Printify's products, for the price and visibility pushes. */
     products: new Map<string, Doc>(),
+    /**
+     * Called for each product PUT, before (`'before'`) and after (`'after'`) Printify takes the new
+     * variant list. A test returns a promise from it to hold that request there.
+     */
+    onPut: null as null | ((when: 'before' | 'after', body: Doc) => void | Promise<void>),
   }
   const fetch = (async (url: string, init: RequestInit) => {
     const path = url.replace('https://api.printify.com/v1', '')
@@ -64,7 +69,15 @@ function fakePrintify() {
       const found = state.products.get(prod[1]!)
       return found ? Response.json(found) : Response.json({ error: 'not found' }, { status: 404 })
     }
-    if (prod && call.method === 'PUT') return Response.json({})
+    if (prod && call.method === 'PUT') {
+      await state.onPut?.('before', call.body!)
+      // Printify replaces the variant list with the one sent.
+      const held = state.products.get(prod[1]!)
+      if (held && Array.isArray(call.body?.variants))
+        held.variants = (held.variants as Doc[]).map((v) => ({ ...v, ...(call.body!.variants as Doc[]).find((sent) => sent.id === v.id) }))
+      await state.onPut?.('after', call.body!)
+      return Response.json({})
+    }
     if (call.method === 'POST' && /\/products\/[^/]+\/(publish|unpublish)\.json$/.test(path)) return Response.json({})
     return Response.json({ error: `unexpected ${call.method} ${path}` }, { status: 500 })
   }) as typeof globalThis.fetch
@@ -865,6 +878,9 @@ describe('the fulfillment fields, on a real database', () => {
 // A host whose orders keep versions and whose editors manage the catalog.
 let cat: Store
 let catItem: { product: string; variant: string }
+// Booted once, by whichever group runs first.
+let catalog: Promise<Store> | null = null
+const catalogStore = () => (catalog ??= boot(mongo, 'printify-catalog', null, { catalog: true }))
 const fulfillmentOf = async (s: Store, id: unknown) => (await get(s, id)).fulfillment ?? {}
 const versionsOf = async (s: Store, collection: 'orders' | 'products', id: unknown) =>
   (await s.payload.findVersions({ collection, where: { parent: { equals: id } }, sort: 'createdAt', depth: 0, limit: 50 })).docs as Doc[]
@@ -888,7 +904,7 @@ async function withManage<T>(s: Store, manage: (args: Doc) => unknown, fn: () =>
 
 describe('the Printify fields are kept on every write but the plugin’s own, on a real database', () => {
   beforeAll(async () => {
-    cat = await boot(mongo, 'printify-catalog', null, { catalog: true })
+    cat = await catalogStore()
     catItem = await stocked(cat, null, product('pf-cat-1', 5001, 'Catalog Mug'))
   }, 120_000)
 
@@ -1266,6 +1282,163 @@ describe('the Printify fields are kept on every write but the plugin’s own, on
   })
 })
 
+describe('price edits that overlap, on a real database', () => {
+  beforeAll(async () => {
+    cat = await catalogStore()
+  }, 120_000)
+
+  const twoSizes = (id: string, a: number, b: number): Doc => ({
+    ...product(id, a, `Overlap ${id}`),
+    options: [{ name: 'Size', type: 'size', values: [{ id: a, title: '11 oz' }, { id: b, title: '15 oz' }] }],
+    variants: [
+      { id: a, price: 1500, title: '11 oz', is_enabled: true, options: [a] },
+      { id: b, price: 1800, title: '15 oz', is_enabled: true, options: [b] },
+    ],
+    is_locked: false,
+  })
+  /** A two-variant Printify product, synced into the catalog store. Returns the variant ids by Printify variant id. */
+  async function twoVariants(id: string, a: number, b: number) {
+    const p = twoSizes(id, a, b)
+    cat.printify.state.products.set(id, p)
+    const ours = await syncPrintifyProduct(cat.payload, cat.opts, null, p as PrintifyProduct)
+    const vs = (await cat.payload.find({ collection: 'variants', where: { product: { equals: ours.id } }, depth: 0, draft: true })).docs as Doc[]
+    const of = (n: number) => String(vs.find((v) => v.printify.variantId === n)!.id)
+    return { product: ours.id, a: of(a), b: of(b) }
+  }
+  const atPrintify = (id: string, variantId: number) => (cat.printify.state.products.get(id)!.variants as Doc[]).find((v) => v.id === variantId)!.price as number
+  const puts = (from: number) => cat.printify.calls.slice(from).filter((c) => c.method === 'PUT')
+  const edit = (variant: string, price: number, user = 'admin') => rest(cat, `/variants/${variant}`, { method: 'PATCH', user, body: JSON.stringify({ priceInUSD: price }) })
+  /** Holds the PUT that carries `price`, `when` Printify takes it, until the returned `letGo` is called. `reached` settles once it is held. */
+  function holdPut(price: number, when: 'before' | 'after') {
+    let letGo!: () => void
+    const release = new Promise<void>((r) => (letGo = r))
+    let arrived!: () => void
+    const reached = new Promise<void>((r) => (arrived = r))
+    cat.printify.state.onPut = (at, body) => {
+      if (at !== when || !(body.variants as Doc[]).some((v) => v.price === price)) return
+      arrived()
+      return release
+    }
+    return { reached, letGo }
+  }
+
+  it('answers 200 and 409 to two edits of one variant at once, and Payload and Printify hold the same price', async () => {
+    const own = await twoVariants('pf-overlap-1', 6101, 6102)
+    await withManage(cat, () => true, async () => {
+      // Six rounds. The first edit is held between its read and its push (even rounds) or between
+      // its push and its commit (odd rounds) while the second runs to its answer.
+      for (let round = 0; round < 6; round++) {
+        const first = 5100 + round * 200
+        const second = first + 100
+        const before = cat.printify.calls.length
+        const priceBefore = (await variantDoc(cat, own.a)).priceInUSD
+        const hold = holdPut(first, round % 2 ? 'after' : 'before')
+        let answers: { status: number; body: Doc }[]
+        try {
+          const held = edit(own.a, first)
+          await hold.reached
+          const other = await edit(own.a, second)
+          hold.letGo()
+          answers = [await held, other]
+        } finally {
+          hold.letGo()
+          cat.printify.state.onPut = null
+        }
+        expect(priceBefore).not.toBe(first)
+        expect(answers.map((a) => a.status)).toEqual([200, 409])
+        expect(JSON.stringify(answers[1]!.body)).toMatch(/being saved by someone else at the same moment/)
+        // The refused edit sent nothing, so the one push is the winner's, and all three agree.
+        expect(puts(before).map((c) => (c.body!.variants as Doc[]).find((v) => v.id === 6101)!.price)).toEqual([first])
+        expect((await variantDoc(cat, own.a)).priceInUSD).toBe(first)
+        expect(atPrintify('pf-overlap-1', 6101)).toBe(first)
+        expect(atPrintify('pf-overlap-1', 6102)).toBe(1800)
+      }
+    })
+  })
+
+  it('keeps Payload and Printify the same when two edits of one variant are sent together, with nothing held', async () => {
+    const own = await twoVariants('pf-overlap-2', 6201, 6202)
+    await withManage(cat, () => true, async () => {
+      for (let round = 0; round < 8; round++) {
+        const prices = [7100 + round * 200, 7200 + round * 200]
+        const before = cat.printify.calls.length
+        const answers = await Promise.all(prices.map((p) => edit(own.a, p)))
+        const statuses = answers.map((a) => a.status)
+        // Never a 500. One is saved; the other is refused, or saved too when it started after the first finished.
+        expect(statuses.filter((s) => s !== 200 && s !== 409)).toEqual([])
+        const won = prices.filter((_, i) => statuses[i] === 200)
+        expect(won.length).toBeGreaterThanOrEqual(1)
+        // Only the saved edits were sent, and Payload holds the price Printify was sent last.
+        const sent = puts(before).map((c) => (c.body!.variants as Doc[]).find((v) => v.id === 6201)!.price as number)
+        expect([...sent].sort()).toEqual([...won].sort())
+        const stored = (await variantDoc(cat, own.a)).priceInUSD
+        expect(stored).toBe(sent.at(-1))
+        expect(atPrintify('pf-overlap-2', 6201)).toBe(stored)
+      }
+    })
+  })
+
+  it('refuses an edit of another variant of the same product while one is being pushed, so neither price is lost at Printify', async () => {
+    const own = await twoVariants('pf-overlap-3', 6301, 6302)
+    await withManage(cat, () => true, async () => {
+      for (let round = 0; round < 3; round++) {
+        const [a, b] = [8100 + round * 100, 9100 + round * 100]
+        const before = cat.printify.calls.length
+        const otherBefore = (await variantDoc(cat, own.b)).priceInUSD
+        const hold = holdPut(a, 'before')
+        try {
+          const held = edit(own.a, a)
+          await hold.reached
+          const other = await edit(own.b, b)
+          expect(other.status).toBe(409)
+          expect((await variantDoc(cat, own.b)).priceInUSD).toBe(otherBefore)
+          hold.letGo()
+          expect((await held).status).toBe(200)
+        } finally {
+          hold.letGo()
+          cat.printify.state.onPut = null
+        }
+        expect(puts(before)).toHaveLength(1)
+        // Tried again, the second edit goes through, and Printify holds both.
+        expect((await edit(own.b, b)).status).toBe(200)
+        expect([(await variantDoc(cat, own.a)).priceInUSD, (await variantDoc(cat, own.b)).priceInUSD]).toEqual([a, b])
+        expect([atPrintify('pf-overlap-3', 6301), atPrintify('pf-overlap-3', 6302)]).toEqual([a, b])
+      }
+    })
+  })
+
+  it('pushes both prices when one bulk update changes two variants of a product at once', async () => {
+    const own = await twoVariants('pf-overlap-4', 6401, 6402)
+    await withManage(cat, () => true, async () => {
+      const before = cat.printify.calls.length
+      // Each push waits a little between its read and its write, so two at once would overlap.
+      cat.printify.state.onPut = (when) => (when === 'before' ? new Promise<void>((r) => setTimeout(r, 30)) : undefined)
+      let result: { errors: unknown[] }
+      try {
+        result = await cat.payload.update({ collection: 'variants', where: { product: { equals: own.product } }, data: { priceInUSD: 2100 } as never })
+      } finally {
+        cat.printify.state.onPut = null
+      }
+      expect(result.errors).toEqual([])
+      expect(puts(before)).toHaveLength(2)
+      expect([(await variantDoc(cat, own.a)).priceInUSD, (await variantDoc(cat, own.b)).priceInUSD]).toEqual([2100, 2100])
+      expect([atPrintify('pf-overlap-4', 6401), atPrintify('pf-overlap-4', 6402)]).toEqual([2100, 2100])
+    })
+  })
+
+  it('refuses a price edit made outside a transaction, sends nothing and keeps the price', async () => {
+    const own = await twoVariants('pf-overlap-5', 6501, 6502)
+    await withManage(cat, () => true, async () => {
+      const before = cat.printify.calls.length
+      const attempt = cat.payload.update({ collection: 'variants', id: own.a, data: { priceInUSD: 2600 } as never, disableTransaction: true })
+      await expect(attempt).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/needs a database transaction/) })
+      expect(cat.printify.calls.slice(before)).toEqual([])
+      expect((await variantDoc(cat, own.a)).priceInUSD).toBe(1500)
+      expect(atPrintify('pf-overlap-5', 6501)).toBe(1500)
+    })
+  })
+})
+
 describe('webhooks, on a real database', () => {
   it('copies a signed order event onto the order with that Printify id, and no other', async () => {
     const a = await order(one, item)
@@ -1535,6 +1708,24 @@ describe('without database transactions', () => {
     }
     expect(bare.printify.state.calls.length).toBe(calls)
     expect((await get(bare, o.id)).fulfillment.status).toBe('unknown')
+  })
+
+  it('refuses a pushed price edit with a 409, sends nothing and keeps the price, until allowUnguardedSends is on', async () => {
+    bare.printify.state.products.set('pf-prod-9', { ...product('pf-prod-9', 9001, 'Test Tote'), is_locked: false })
+    const held = () => (bare.printify.state.products.get('pf-prod-9')!.variants as Doc[])[0]!.price
+    await withManage(bare, () => true, async () => {
+      const before = bare.printify.calls.length
+      const priceBefore = (await variantDoc(bare, bareItem.variant)).priceInUSD
+      const refused = await rest(bare, `/variants/${bareItem.variant}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ priceInUSD: 1750 }) })
+      expect(refused.status).toBe(409)
+      expect(JSON.stringify(refused.body)).toMatch(/needs a database transaction/)
+      expect(bare.printify.calls.slice(before)).toEqual([])
+      expect([(await variantDoc(bare, bareItem.variant)).priceInUSD, held()]).toEqual([priceBefore, 1500])
+      // The host that opted out of transactions gets the push, with no protection against overlaps.
+      const allowed = await unguarded(() => rest(bare, `/variants/${bareItem.variant}`, { method: 'PATCH', user: 'admin', body: JSON.stringify({ priceInUSD: 1750 }) }))
+      expect(allowed.status).toBe(200)
+      expect([(await variantDoc(bare, bareItem.variant)).priceInUSD, held()]).toEqual([1750, 1750])
+    })
   })
 
   describe('with allowUnguardedSends', () => {

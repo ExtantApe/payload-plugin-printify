@@ -7,6 +7,7 @@ import { pushVariantPriceHook } from '../src/prices'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from '../src/types'
 import { pushVisibilityHook } from '../src/visibility'
 import { webhookEndpoint } from '../src/webhook'
+import { liveTransaction } from './tx'
 
 // No test here reaches Printify: every client gets a fake fetch.
 const TOKEN = 'fake-printify-token-abc123'
@@ -302,7 +303,8 @@ describe('shop sync and webhook registration', () => {
 
 describe('price and visibility pushes refuse when Printify does', () => {
   const variant = { id: 'v1', product: 'p1', priceInUSD: 1500, printify: { variantId: 501 } }
-  const req = { payload: { findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) }, query: {} } as unknown as PayloadRequest
+  const live = liveTransaction()
+  const req = { transactionID: live.transactionID, payload: { db: live.db, findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) }, query: {} } as unknown as PayloadRequest
   const price = (fetch: typeof globalThis.fetch, value: number) =>
     pushVariantPriceHook(resolved({ apiToken: TOKEN, shopId: '1', pushPrices: true, fetch }))({ data: { priceInUSD: value }, originalDoc: variant, operation: 'update', req, context: {} } as never)
 

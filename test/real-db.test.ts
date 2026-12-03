@@ -491,7 +491,7 @@ describe('the paid-order hook, on a real database', () => {
   })
 })
 
-describe('one request for several writes (bottle 186)', () => {
+describe('one request for several writes', () => {
   // Payload merges a nested call's context into the request it is given and runs a bulk update's
   // docs in parallel on one request. The order-recording write must not leave printify: true there.
   it('sends every paid order when one request pays them one after another', async () => {

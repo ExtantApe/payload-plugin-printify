@@ -283,6 +283,11 @@ save) don't ask. The plugin's own writes (the sync, webhooks and sending a paid 
 either: sending is gated by `beforePrintifyWrite`, which still runs for price and visibility
 pushes after `access.manage` says yes.
 
+The plugin refuses to start when `access` is set to something other than an object, when
+`access.manage` is set to something other than a function, or when `refuseLockedWrites` is set to
+something other than `true` or `false`. The error names the option and the kind of value it found,
+and never prints the value.
+
 ```ts
 access: {
   manage: async ({ req, user, action, site }) =>

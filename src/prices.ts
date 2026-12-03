@@ -1,7 +1,7 @@
-import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type CollectionSlug } from 'payload'
+import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type CollectionSlug, type PayloadRequest } from 'payload'
 
-import { clientOf, PrintifyError } from './client'
-import { askBeforeWrite, inTransaction, pushes, take } from './guard'
+import { clientOf } from './client'
+import { askBeforeWrite, inTransaction, pushes, pushRefusal, take } from './guard'
 import { mayManage, NOT_MANAGER } from './manage'
 import type { ResolvedPrintifyOptions } from './types'
 
@@ -38,23 +38,29 @@ async function oneAtATime<T>(key: string, fn: () => Promise<T>): Promise<T> {
 type PricePush = { productId: string; variantId: number; price: number }
 const keyOf = (opts: ResolvedPrintifyOptions, id: unknown) => `${opts.collections.variants}/${String(id)}`
 
-/** Reads the Printify product and writes its variant list back with one price changed. */
-async function sendPrice(opts: ResolvedPrintifyOptions, { productId, variantId, price }: PricePush): Promise<void> {
+const WHOLE_CENTS = 'Printify prices are whole cents above zero.'
+
+/**
+ * Reads the Printify product and writes its variant list back with one price changed. `saved` says
+ * Payload has already saved the variant, which decides what a failure says (see `pushRefusal`).
+ */
+async function sendPrice(opts: ResolvedPrintifyOptions, req: PayloadRequest, { productId, variantId, price }: PricePush, saved: boolean): Promise<void> {
   const client = clientOf(opts)
+  let sent = false
   try {
+    if (!Number.isInteger(price) || price <= 0) throw new APIError(WHOLE_CENTS, 400)
     await oneAtATime(`${opts.shopId}/${productId}`, async () => {
       const current = await client.product(opts.shopId!, productId)
       if (current.is_locked) throw new APIError('Printify is publishing this product; try again in a few minutes.', 409)
       if (!current.variants.some((v) => v.id === variantId)) throw new APIError('Printify no longer has this variant.', 409)
+      sent = true
       // Printify replaces the variant list: send every variant, changing one price.
       await client.updateProduct(opts.shopId!, productId, {
         variants: current.variants.map((v) => ({ id: v.id, price: v.id === variantId ? price : v.price, is_enabled: v.is_enabled })),
       })
     })
   } catch (error) {
-    if (error instanceof APIError) throw error
-    const reason = error instanceof PrintifyError ? `Printify answered ${error.status}` : (error as Error).message
-    throw new APIError(`Price not changed: ${reason}.`, 502)
+    throw await pushRefusal(req, error, { what: 'Price', old: 'price', saved, sent })
   }
 }
 
@@ -81,7 +87,7 @@ export const pushVariantPriceHook =
     const price = data[field]
     const variantId = originalDoc?.printify?.variantId as number | null | undefined
     if (variantId == null || typeof price !== 'number' || price === originalDoc?.[field]) return data
-    if (!Number.isInteger(price) || price <= 0) throw new APIError('Printify prices are whole cents above zero.', 400)
+    if (!Number.isInteger(price) || price <= 0) throw new APIError(WHOLE_CENTS, 400)
 
     if (!(await mayManage(opts, { req, action: 'price', id: originalDoc?.id, doc: originalDoc, data }))) throw new APIError(`Price not changed: ${NOT_MANAGER}`, 403)
 
@@ -107,15 +113,16 @@ export const pushVariantPriceHook =
       return data
     }
     if (opts.allowUnguardedSends !== true) throw new APIError(NO_TRANSACTION_PRICE, 409)
-    await sendPrice(opts, push)
+    await sendPrice(opts, req, push, false)
     return data
   }
 
 /**
  * variants afterChange (pushPrices): sends the price `pushVariantPriceHook` allowed, now that
  * Payload has checked and saved the variant inside the transaction. If Printify refuses (blocked,
- * product locked while publishing, API error) this throws and Payload rolls the save back, so the
- * two never disagree. It sends the price that was saved. Runs last of the plugin's hooks.
+ * product locked while publishing, API error) this throws. Payload then rolls the save back, except
+ * for a record of a bulk update that saves its records together: that one is kept, and the error
+ * says so (see `pushRefusal`). It sends the price that was saved. Runs last of the plugin's hooks.
  */
 export const pushSavedPriceHook =
   (opts: ResolvedPrintifyOptions): CollectionAfterChangeHook =>
@@ -129,8 +136,7 @@ export const pushSavedPriceHook =
     // Nothing to send when the price ended up as it was: a later hook put it back, or the push was
     // left waiting by an earlier save on this request that Payload refused.
     if (price === previousDoc?.[field]) return doc
-    if (!Number.isInteger(price) || price <= 0) throw new APIError('Printify prices are whole cents above zero.', 400)
-    await sendPrice(opts, { ...push, price })
+    await sendPrice(opts, req, { ...push, price }, true)
     return doc
   }
 

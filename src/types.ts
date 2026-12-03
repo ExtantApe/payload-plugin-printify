@@ -110,6 +110,16 @@ export type PrintifyPluginOptions = {
    * See the README before turning it on.
    */
   allowUnguardedSends?: boolean
+  /** Warnings the plugin logs at start. Each is on unless set to exactly `false`. */
+  warnings?: {
+    /**
+     * Warn when `pushPrices` or `pushVisibility` is on and the MongoDB adapter is without
+     * `bulkOperationsSingleTransaction: true`. A bulk update then saves its records together, and
+     * a record whose push Printify refused is kept, with an error that says so. The README, under
+     * Database transactions, says what the adapter setting changes and what it leaves. Default true.
+     */
+    bulkTransaction?: boolean
+  }
   /** Settling orders whose Printify create had an unclear outcome. */
   settle?: {
     /**

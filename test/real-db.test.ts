@@ -38,11 +38,12 @@ function fakePrintify() {
     products: new Map<string, Doc>(),
     /**
      * Called for each product PUT, before (`'before'`) and after (`'after'`) Printify takes the new
-     * variant list. A test returns a promise from it to hold that request there.
+     * variant list. A test returns a promise from it to hold that request there, or a Response from
+     * `'before'` to answer the request with it and leave the variant list as it was.
      */
-    onPut: null as null | ((when: 'before' | 'after', body: Doc) => void | Promise<void>),
-    // Called for each publish or unpublish before Printify answers. A test returns a promise from it to hold that request there.
-    onVisibility: null as null | ((path: string) => void | Promise<void>),
+    onPut: null as null | ((when: 'before' | 'after', body: Doc) => void | Response | Promise<void | Response>),
+    // Called for each publish or unpublish before Printify answers. A test returns a promise from it to hold that request there, or a Response to answer with.
+    onVisibility: null as null | ((path: string) => void | Response | Promise<void | Response>),
   }
   const fetch = (async (url: string, init: RequestInit) => {
     const path = url.replace('https://api.printify.com/v1', '')
@@ -72,7 +73,8 @@ function fakePrintify() {
       return found ? Response.json(found) : Response.json({ error: 'not found' }, { status: 404 })
     }
     if (prod && call.method === 'PUT') {
-      await state.onPut?.('before', call.body!)
+      const refused = await state.onPut?.('before', call.body!)
+      if (refused instanceof Response) return refused
       // Printify replaces the variant list with the one sent.
       const held = state.products.get(prod[1]!)
       if (held && Array.isArray(call.body?.variants))
@@ -81,8 +83,8 @@ function fakePrintify() {
       return Response.json({})
     }
     if (call.method === 'POST' && /\/products\/[^/]+\/(publish|unpublish)\.json$/.test(path)) {
-      await state.onVisibility?.(path)
-      return Response.json({})
+      const refused = await state.onVisibility?.(path)
+      return refused instanceof Response ? refused : Response.json({})
     }
     return Response.json({ error: `unexpected ${call.method} ${path}` }, { status: 500 })
   }) as typeof globalThis.fetch
@@ -1440,30 +1442,42 @@ describe('price edits that overlap, on a real database', () => {
   })
 
   describe('a bulk update in which Printify refuses one record’s push', () => {
-    // Two variants of one product get one price. Printify fails the write that carries the second variant's new price.
-    async function bulk(s: Store, id: string, a: number, b: number) {
+    const refusal = () => Response.json({ error: 'made-up refusal' }, { status: 422 })
+    const eachStore = async () => (each ??= await boot(mongo, 'printify-per-record', null, { perRecord: true }))
+    // Two variants of one product get one price, the second variant saved first (it costs more, and the
+    // update sorts by price, highest first). Printify fails the write that carries the new price of the
+    // variant `fail` picks (the second unless told otherwise), with `how` (a network failure unless told otherwise).
+    async function bulk(s: Store, id: string, a: number, b: number, how: () => Response | undefined = () => { throw new Error('made-up network failure') }, fail: 'a' | 'b' = 'b') {
       const p = twoSizes(id, a, b)
       s.printify.state.products.set(id, p)
       const ours = await syncPrintifyProduct(s.payload, s.opts, null, p as PrintifyProduct)
       const vs = (await s.payload.find({ collection: 'variants', where: { product: { equals: ours.id } }, depth: 0, draft: true })).docs as Doc[]
       const of = (n: number) => String(vs.find((v) => v.printify.variantId === n)!.id)
       const held = (n: number) => (s.printify.state.products.get(id)!.variants as Doc[]).find((v) => v.id === n)!.price as number
+      const failing = fail === 'a' ? a : b
       s.printify.state.onPut = (when, body) => {
-        if (when === 'before' && (body.variants as Doc[]).some((v) => v.id === b && v.price === 2900)) throw new Error('made-up network failure')
+        if (when === 'before' && (body.variants as Doc[]).some((v) => v.id === failing && v.price === 2900)) return how()
       }
-      let result: { errors: { id: unknown }[] }
+      let result: { docs: Doc[]; errors: { id: unknown; message: string }[] }
       try {
-        result = await withManage(s, () => true, () => s.payload.update({ collection: 'variants', where: { product: { equals: ours.id } }, data: { priceInUSD: 2900 } as never }))
+        result = (await withManage(s, () => true, () => s.payload.update({ collection: 'variants', where: { product: { equals: ours.id } }, sort: '-priceInUSD', data: { priceInUSD: 2900 } as never }))) as never
       } finally {
         s.printify.state.onPut = null
       }
       const stored = [(await variantDoc(s, of(a))).priceInUSD, (await variantDoc(s, of(b))).priceInUSD]
-      return { failed: result.errors.map((e) => String(e.id)), b: of(b), stored, atPrintify: [held(a), held(b)] }
+      return {
+        failed: result.errors.map((e) => String(e.id)),
+        messages: result.errors.map((e) => e.message),
+        updated: result.docs.map((d) => String(d.id)),
+        a: of(a),
+        b: of(b),
+        stored,
+        atPrintify: [held(a), held(b)],
+      }
     }
 
-    it('rolls back that record alone when the adapter gives each record its own transaction', async () => {
-      each = await boot(mongo, 'printify-per-record', null, { perRecord: true })
-      const after = await bulk(each, 'pf-bulk-1', 6601, 6602)
+    it('rolls back that record alone when the adapter gives each record its own transaction and it is the first one saved', async () => {
+      const after = await bulk(await eachStore(), 'pf-bulk-1', 6601, 6602)
       expect(after.failed).toEqual([after.b])
       expect(after.stored).toEqual([2900, 1800])
       expect(after.atPrintify).toEqual([2900, 1800])
@@ -1476,6 +1490,91 @@ describe('price edits that overlap, on a real database', () => {
       expect(after.stored).toEqual([2900, 2900])
       expect(after.atPrintify).toEqual([2900, 1800])
     })
+
+    it('says the price was saved and Printify still holds the old one, where the bulk update keeps the record', async () => {
+      const after = await bulk(cat, 'pf-bulk-3', 6801, 6802, refusal)
+      expect(after.failed).toEqual([after.b])
+      expect(after.messages).toEqual(['Price saved in Payload but not changed in Printify: Printify answered 422. Printify still holds the old price.'])
+      expect(after.stored).toEqual([2900, 2900])
+      expect(after.atPrintify).toEqual([2900, 1800])
+      // The same refusal of a single edit afterward is rolled back, and says the price was not changed.
+      cat.printify.state.onPut = (when) => (when === 'before' ? refusal() : undefined)
+      let single: { status: number; body: Doc }
+      try {
+        single = await withManage(cat, () => true, () => edit(after.a, 3100))
+      } finally {
+        cat.printify.state.onPut = null
+      }
+      expect(single.status).toBe(502)
+      expect((single.body.errors as { message: string }[]).map((e) => e.message)).toEqual(['Price not changed: Printify answered 422.'])
+      expect((await variantDoc(cat, after.a)).priceInUSD).toBe(2900)
+    })
+
+    it('says Printify did not confirm, where the bulk update keeps the record and the write got no clear answer', async () => {
+      const after = await bulk(cat, 'pf-bulk-4', 6901, 6902)
+      expect(after.messages).toEqual([
+        'Price saved in Payload, but Printify did not confirm the change: Printify could not be reached, or its answer could not be read. Check the price in Printify.',
+      ])
+      expect(after.stored).toEqual([2900, 2900])
+    })
+
+    it('says the price was not changed, where the adapter rolls that record back on its own', async () => {
+      const after = await bulk(await eachStore(), 'pf-bulk-5', 6611, 6612, refusal)
+      expect(after.failed).toEqual([after.b])
+      expect(after.messages).toEqual(['Price not changed: Printify answered 422.'])
+      expect(after.stored).toEqual([2900, 1800])
+      expect(after.atPrintify).toEqual([2900, 1800])
+    }, 120_000)
+
+    it('also rolls back a record saved earlier in the same bulk update, whose price Printify already took, even with a transaction for each record', async () => {
+      // Payload starts a record's own transaction only after the first failure: the records before it share the one the update opened.
+      const after = await bulk(await eachStore(), 'pf-bulk-6', 6621, 6622, refusal, 'a')
+      expect(after.failed).toEqual([after.a])
+      expect(after.messages).toEqual(['Price not changed: Printify answered 422.'])
+      // The second variant was saved first, sent to Printify and reported as updated. Its save is gone.
+      expect(after.updated).toEqual([after.b])
+      expect(after.stored).toEqual([1500, 1800])
+      expect(after.atPrintify).toEqual([1500, 2900])
+    }, 120_000)
+
+    // Two published products are unpublished by one bulk update. Printify refuses the unpublish of the second.
+    async function bulkHide(s: Store, ids: [string, string], variantIds: [number, number]) {
+      const own: { product: string }[] = []
+      for (const [i, id] of ids.entries()) {
+        const p = { ...product(id, variantIds[i]!, `Bulk hide ${id}`), is_locked: false }
+        s.printify.state.products.set(id, p)
+        own.push(await stocked(s, null, p))
+      }
+      const before = s.printify.calls.length
+      s.printify.state.onVisibility = (path) => (path.includes(`/products/${ids[1]}/`) ? refusal() : undefined)
+      let result: { errors: { id: unknown; message: string }[] }
+      try {
+        result = (await withManage(s, () => true, () =>
+          s.payload.update({ collection: 'products', where: { id: { in: own.map((o) => o.product) } }, data: { _status: 'draft' } as never }),
+        )) as never
+      } finally {
+        s.printify.state.onVisibility = null
+      }
+      const asked = s.printify.calls.slice(before).filter((c) => c.method === 'POST').map((c) => c.path).sort()
+      const stored = [(await productDoc(s, own[0]!.product))._status, (await productDoc(s, own[1]!.product))._status]
+      return { failed: result.errors.map((e) => String(e.id)), messages: result.errors.map((e) => e.message), second: String(own[1]!.product), stored, asked }
+    }
+
+    it('keeps an unpublish Printify refused in a bulk update that is one transaction, and says it was saved and Printify still holds the old visibility', async () => {
+      const after = await bulkHide(cat, ['pf-bulk-hide-1', 'pf-bulk-hide-2'], [6911, 6912])
+      expect(after.failed).toEqual([after.second])
+      expect(after.messages).toEqual(['Visibility saved in Payload but not changed in Printify: Printify answered 422. Printify still holds the old visibility.'])
+      expect(after.asked).toEqual([`/shops/${SHOP}/products/pf-bulk-hide-1/unpublish.json`, `/shops/${SHOP}/products/pf-bulk-hide-2/unpublish.json`])
+      // Both are drafts in Payload, though Printify refused the second.
+      expect(after.stored).toEqual(['draft', 'draft'])
+    })
+
+    it('rolls back an unpublish Printify refused where the adapter gives each record its own transaction, and says it was not changed', async () => {
+      const after = await bulkHide(await eachStore(), ['pf-bulk-hide-3', 'pf-bulk-hide-4'], [6921, 6922])
+      expect(after.failed).toEqual([after.second])
+      expect(after.messages).toEqual(['Visibility not changed: Printify answered 422.'])
+      expect(after.stored).toEqual(['draft', 'published'])
+    }, 120_000)
   })
 
   it('refuses a price edit made outside a transaction, sends nothing and keeps the price', async () => {
@@ -1670,6 +1769,56 @@ describe('pushes wait for Payload’s checks and its save, on a real database', 
         expect((await productDoc(cat, own.product))._status).toBe('draft')
       }
     })
+  })
+
+  it('says the visibility was not changed when Printify refuses a single unpublish, and keeps the product published', async () => {
+    const own = await synced('pf-checked-8', 7801)
+    await withManage(cat, () => true, async () => {
+      cat.printify.state.onVisibility = () => Response.json({ error: 'made-up refusal' }, { status: 422 })
+      let hide: { status: number; body: Doc }
+      try {
+        hide = await patch(`/products/${own.product}`, { _status: 'draft' })
+      } finally {
+        cat.printify.state.onVisibility = null
+      }
+      expect(hide.status).toBe(502)
+      expect((hide.body.errors as { message: string }[]).map((e) => e.message)).toEqual(['Visibility not changed: Printify answered 422.'])
+      expect((await productDoc(cat, own.product))._status).toBe('published')
+    })
+  })
+
+  it('answers fixed text when a push fails with an error that isn’t Printify’s answer, and logs the error', async () => {
+    const own = await synced('pf-checked-9', 7901)
+    const detail = 'connect ECONNREFUSED 10.20.30.40:8443'
+    const logged: unknown[] = []
+    const logger = cat.payload.logger as unknown as { error: (...args: unknown[]) => void }
+    const error = logger.error
+    logger.error = (...args: unknown[]) => void logged.push(args)
+    cat.printify.state.onPut = () => {
+      throw new Error(detail)
+    }
+    cat.printify.state.onVisibility = () => {
+      throw new Error(detail)
+    }
+    try {
+      await withManage(cat, () => true, async () => {
+        const price = await patch(`/variants/${own.variant}`, { priceInUSD: 2400 })
+        const hide = await patch(`/products/${own.product}`, { _status: 'draft' })
+        expect([price.status, hide.status]).toEqual([502, 502])
+        expect((price.body.errors as { message: string }[]).map((e) => e.message)).toEqual(['Price not changed: Printify could not be reached, or its answer could not be read.'])
+        expect((hide.body.errors as { message: string }[]).map((e) => e.message)).toEqual(['Visibility not changed: Printify could not be reached, or its answer could not be read.'])
+        expect(JSON.stringify([price.body, hide.body])).not.toMatch(/ECONNREFUSED|10\.20\.30\.40|8443/)
+        expect((await variantDoc(cat, own.variant)).priceInUSD).toBe(1500)
+        expect((await productDoc(cat, own.product))._status).toBe('published')
+      })
+    } finally {
+      cat.printify.state.onPut = null
+      cat.printify.state.onVisibility = null
+      logger.error = error
+    }
+    const mine = logged.filter((args) => /push failed/.test(String((args as unknown[])[1])))
+    expect(mine.map((args) => (args as unknown[])[1])).toEqual(['Printify: price push failed', 'Printify: visibility push failed'])
+    expect(mine.map((args) => ((args as unknown[])[0] as { err: Error }).err.message)).toEqual([detail, detail])
   })
 
   it('answers a refusal by the host’s beforePrintifyWrite with a fixed message, and keeps its words in the server log', async () => {

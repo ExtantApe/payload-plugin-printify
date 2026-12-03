@@ -2,6 +2,35 @@
 
 Newest first.
 
+## 2026-12-03: what a refused push says, and the bulk update warning
+
+Suite: 242 tests in 6 files (13 new). The fake Printify can now answer a product write, a publish or an unpublish with a response of the test's choosing, so a test can have Printify refuse with a 4xx as well as fail the connection. The bulk tests sort their update by price so the order the records are saved in is fixed. Real-database tests use the in-memory MongoDB replica set.
+
+| Promise | Tests |
+| --- | --- |
+| In a bulk update that Payload runs as one transaction, a record whose price Printify refused is kept, and its error says it was saved and that Printify still holds the old price | `real-db.test.ts` "says the price was saved and Printify still holds the old one, where the bulk update keeps the record" (a 422 for one of two variants, the exact message, both prices stored, the old price at Printify; then one edit refused the same way is a 502 with `Price not changed`, rolled back) |
+| The same record, when the write got no clear answer, is told to check Printify | `real-db.test.ts` "says Printify did not confirm, where the bulk update keeps the record and the write got no clear answer" (a network failure during the write, the exact message) |
+| Where each record has its own transaction, the refused record is rolled back and the old wording stays | `real-db.test.ts` "says the price was not changed, where the adapter rolls that record back on its own" (`bulkOperationsSingleTransaction: true`, the exact message, the old price on both sides) |
+| A bulk publish or unpublish has the same gap and the same messages | `real-db.test.ts` "keeps an unpublish Printify refused in a bulk update that is one transaction, and says it was saved and Printify still holds the old visibility" (two products, both drafts in Payload, the exact message); "rolls back an unpublish Printify refused where the adapter gives each record its own transaction, and says it was not changed" (the refused product still published) |
+| A single publish or unpublish Printify refuses keeps the old wording and is rolled back | `real-db.test.ts` "says the visibility was not changed when Printify refuses a single unpublish, and keeps the product published" (REST, 502) |
+| An error that isn't Printify's answer never reaches the caller, and is logged | `real-db.test.ts` "answers fixed text when a push fails with an error that isn’t Printify’s answer, and logs the error" (REST, a price edit and an unpublish, an error naming a made-up internal address, 502, fixed text, the address absent from both bodies, both errors in the log, nothing changed); `client-webhook.test.ts` "never quotes an answer it could not read: fixed text to the caller, the error to the log" (an HTML page with a 200) |
+| The plugin warns at start when pushes are on and a bulk update saves its records together | `plugin.test.ts` "warns when prices or visibility are pushed and a bulk update saves its records together" |
+| The warning is quiet with the adapter setting, and with the opt-out | `plugin.test.ts` "stays quiet when the adapter gives each record its own transaction"; "stays quiet when the host turned the warning off, and only then" (`warnings: {}` and `bulkTransaction: true` still warn); "stays quiet when nothing is pushed, the plugin is off, or pushes can’t run after the save" |
+
+Seven of the new tests fail on the code before this change. Three pin a kept record's message, where the old code read `Price not changed` and `Visibility not changed`. Two pin the fixed text, where the internal address or the parser's message came back. Two are warning tests. The other six pass on the old code too: they pin wording that stays, quiet cases of a warning that didn't exist, and the adapter behavior found while testing.
+
+### Gaps added
+
+- With `bulkOperationsSingleTransaction: true`, a record saved earlier in the same bulk update than the first refused one loses its save, though Printify took its change and Payload lists it as updated. Payload 3.92.1 opens a record's own transaction only after the first failure. `real-db.test.ts` "also rolls back a record saved earlier in the same bulk update, whose price Printify already took, even with a transaction for each record" pins it, so a change in Payload shows up. The earlier test for that adapter setting passed because its refused record was saved first; its name now says so. The README lists the gap, and this change leaves it unfixed.
+
+### Gaps skipped
+
+- The `=== true` form for `allowUnguardedSends` in the plugin's setup: the option is normalized when the plugin starts, so nothing behaves differently, and the existing tests for it still pass.
+- A bulk update on a transaction its caller opened and later rolls back: the message says the record was saved. The plugin can't see the caller's roll-back.
+- A bulk update that runs another bulk update inside it on the same transaction: counted in the code, checked by reading only.
+- The warning on a real Payload start: the real-database stores start with pushes off, and the unit tests call the plugin's `onInit` directly.
+- GraphQL and the admin UI in a browser, as before.
+
 ## 2026-12-02: pushes after the save, and visibility changes that overlap
 
 Suite: 229 tests in 6 files (17 new). The fake Printify can now hold a publish or unpublish before it answers, as it could a product write. `test/tx.ts` gained `saveVariant` and `saveProduct`, which run a hook pair the way Payload does: beforeChange, a step where Payload's checks and save would be, then afterChange. Real-database tests use the in-memory MongoDB replica set and go through REST unless noted. Each checks the answer, what is stored and what the fake Printify received.

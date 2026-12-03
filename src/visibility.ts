@@ -1,7 +1,7 @@
-import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook } from 'payload'
+import { APIError, type CollectionAfterChangeHook, type CollectionBeforeChangeHook, type PayloadRequest } from 'payload'
 
-import { clientOf, PrintifyError } from './client'
-import { askBeforeWrite, inTransaction, pushes, take } from './guard'
+import { clientOf } from './client'
+import { askBeforeWrite, inTransaction, pushes, pushRefusal, take } from './guard'
 import { mayManage, NOT_MANAGER } from './manage'
 import type { ResolvedPrintifyOptions } from './types'
 
@@ -12,18 +12,21 @@ export const VISIBILITY_BUSY =
 type VisibilityPush = { productId: string; next: 'draft' | 'published' }
 const keyOf = (opts: ResolvedPrintifyOptions, id: unknown) => `${opts.collections.products}/${String(id)}`
 
-/** Publishes or unpublishes the Printify product, unless Printify has it locked. */
-async function sendVisibility(opts: ResolvedPrintifyOptions, { productId, next }: VisibilityPush): Promise<void> {
+/**
+ * Publishes or unpublishes the Printify product, unless Printify has it locked. `saved` says Payload
+ * has already saved the product, which decides what a failure says (see `pushRefusal`).
+ */
+async function sendVisibility(opts: ResolvedPrintifyOptions, req: PayloadRequest, { productId, next }: VisibilityPush, saved: boolean): Promise<void> {
   const client = clientOf(opts)
+  let sent = false
   try {
     const current = await client.product(opts.shopId!, productId)
     if (current.is_locked) throw new APIError('Printify is publishing this product; try again in a few minutes.', 409)
+    sent = true
     if (next === 'published') await client.publish(opts.shopId!, productId)
     else await client.unpublish(opts.shopId!, productId)
   } catch (error) {
-    if (error instanceof APIError) throw error
-    const reason = error instanceof PrintifyError ? `Printify answered ${error.status}` : (error as Error).message
-    throw new APIError(`Visibility not changed: ${reason}.`, 502)
+    throw await pushRefusal(req, error, { what: 'Visibility', old: 'visibility', saved, sent })
   }
 }
 
@@ -64,15 +67,16 @@ export const pushVisibilityHook =
       pushes.set(req, keyOf(opts, originalDoc?.id), push)
       return data
     }
-    await sendVisibility(opts, push)
+    await sendVisibility(opts, req, push, false)
     return data
   }
 
 /**
  * products afterChange (pushVisibility): sends the publish or unpublish `pushVisibilityHook`
  * allowed, now that Payload has checked and saved the product inside the transaction. If Printify
- * refuses (blocked, locked while publishing, API error) this throws, and Payload rolls the save
- * back, so the Printify sales channel and the store agree.
+ * refuses (blocked, locked while publishing, API error) this throws. Payload then rolls the save
+ * back, except for a record of a bulk update that saves its records together: that one is kept,
+ * and the error says so (see `pushRefusal`).
  */
 export const pushSavedVisibilityHook =
   (opts: ResolvedPrintifyOptions): CollectionAfterChangeHook =>
@@ -83,6 +87,6 @@ export const pushSavedVisibilityHook =
     // left waiting by an earlier save on this request that Payload refused. `select` may leave it out.
     const now = typeof doc._status === 'string' ? doc._status : push.next
     if (now !== push.next || (now === 'published') === (previousDoc?._status === 'published')) return doc
-    await sendVisibility(opts, push)
+    await sendVisibility(opts, req, push, true)
     return doc
   }

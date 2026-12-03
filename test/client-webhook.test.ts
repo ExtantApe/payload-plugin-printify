@@ -320,6 +320,25 @@ describe('price and visibility pushes refuse when Printify does', () => {
     expect(gone.calls.filter((c) => c.method === 'PUT')).toHaveLength(0)
   })
 
+  it('never quotes an answer it could not read: fixed text to the caller, the error to the log', async () => {
+    // A proxy's error page with a 200 in front of it, naming an internal host.
+    const page = '<html><body>upstream 10.20.30.40:8443 refused</body></html>'
+    const html = recorder((c) => (c.method === 'GET' ? json(product()) : new Response(page, { status: 200 })))
+    const logged: unknown[][] = []
+    const logging = { ...req, payload: { ...req.payload, logger: { error: (...args: unknown[]) => void logged.push(args) } } } as unknown as PayloadRequest
+    const price = await saveVariant(resolved({ apiToken: TOKEN, shopId: '1', pushPrices: true, fetch: html.fetch }), { data: { priceInUSD: 1400 }, originalDoc: variant, req: logging }).catch((e: unknown) => e)
+    expect(price).toMatchObject({ status: 502, message: 'Price not changed: Printify could not be reached, or its answer could not be read.' })
+    const unreadable = recorder(() => new Response(page, { status: 200 }))
+    const hide = await saveProduct(resolved({ apiToken: TOKEN, shopId: '1', pushVisibility: true, fetch: unreadable.fetch }), {
+      data: { _status: 'draft' },
+      originalDoc: { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } },
+      req: logging,
+    }).catch((e: unknown) => e)
+    expect(hide).toMatchObject({ status: 502, message: 'Visibility not changed: Printify could not be reached, or its answer could not be read.' })
+    expect(logged.map((args) => args[1])).toEqual(['Printify: price push failed', 'Printify: visibility push failed'])
+    expect(logged.every((args) => (args[0] as { err: unknown }).err instanceof SyntaxError)).toBe(true)
+  })
+
   it('refuses a visibility change when Printify errors', async () => {
     const down = recorder((c) => (c.method === 'GET' ? json(product()) : new Response('nope', { status: 400 })))
     await expect(

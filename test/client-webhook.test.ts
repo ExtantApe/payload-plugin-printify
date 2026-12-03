@@ -3,17 +3,16 @@ import type { Config, PayloadRequest } from 'payload'
 import { describe, expect, it } from 'vitest'
 
 import { PrintifyClient, PrintifyError, printifyPlugin, registerPrintifyWebhooks, syncPrintifyShop, type PrintifyProduct } from '../src'
-import { pushVariantPriceHook } from '../src/prices'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from '../src/types'
-import { pushVisibilityHook } from '../src/visibility'
 import { webhookEndpoint } from '../src/webhook'
+import { liveTransaction, saveProduct, saveVariant } from './tx'
 
 // No test here reaches Printify: every client gets a fake fetch.
 const TOKEN = 'fake-printify-token-abc123'
 const SECRET = 'fake-webhook-secret'
 const collections = ['products', 'variants', 'variantTypes', 'variantOptions', 'orders'].map((slug) => ({ slug, fields: [] }))
 const resolved = (options: PrintifyPluginOptions) =>
-  (printifyPlugin(options)({ collections, endpoints: [] } as unknown as Config) as Config & { custom: { printify: ResolvedPrintifyOptions } }).custom.printify
+  (printifyPlugin({ access: { manage: () => true }, ...options })({ collections, endpoints: [] } as unknown as Config) as Config & { custom: { printify: ResolvedPrintifyOptions } }).custom.printify
 
 type Call = { method: string; url: string; auth: string | null; body?: string }
 const recorder = (respond: (c: Call, n: number) => Response) => {
@@ -302,9 +301,10 @@ describe('shop sync and webhook registration', () => {
 
 describe('price and visibility pushes refuse when Printify does', () => {
   const variant = { id: 'v1', product: 'p1', priceInUSD: 1500, printify: { variantId: 501 } }
-  const req = { payload: { findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) }, query: {} } as unknown as PayloadRequest
+  const live = liveTransaction()
+  const req = { transactionID: live.transactionID, payload: { db: live.db, findByID: async () => ({ id: 'p1', printify: { productId: 'pf-1' } }) }, query: {} } as unknown as PayloadRequest
   const price = (fetch: typeof globalThis.fetch, value: number) =>
-    pushVariantPriceHook(resolved({ apiToken: TOKEN, shopId: '1', pushPrices: true, fetch }))({ data: { priceInUSD: value }, originalDoc: variant, operation: 'update', req, context: {} } as never)
+    saveVariant(resolved({ apiToken: TOKEN, shopId: '1', pushPrices: true, fetch }), { data: { priceInUSD: value }, originalDoc: variant, req })
 
   it('refuses prices that are not whole cents above zero, without calling Printify', async () => {
     const api = recorder(() => json(product()))
@@ -320,11 +320,29 @@ describe('price and visibility pushes refuse when Printify does', () => {
     expect(gone.calls.filter((c) => c.method === 'PUT')).toHaveLength(0)
   })
 
+  it('never quotes an answer it could not read: fixed text to the caller, the error to the log', async () => {
+    // A proxy's error page with a 200 in front of it, naming an internal host.
+    const page = '<html><body>upstream 10.20.30.40:8443 refused</body></html>'
+    const html = recorder((c) => (c.method === 'GET' ? json(product()) : new Response(page, { status: 200 })))
+    const logged: unknown[][] = []
+    const logging = { ...req, payload: { ...req.payload, logger: { error: (...args: unknown[]) => void logged.push(args) } } } as unknown as PayloadRequest
+    const price = await saveVariant(resolved({ apiToken: TOKEN, shopId: '1', pushPrices: true, fetch: html.fetch }), { data: { priceInUSD: 1400 }, originalDoc: variant, req: logging }).catch((e: unknown) => e)
+    expect(price).toMatchObject({ status: 502, message: 'Price not changed: Printify could not be reached, or its answer could not be read.' })
+    const unreadable = recorder(() => new Response(page, { status: 200 }))
+    const hide = await saveProduct(resolved({ apiToken: TOKEN, shopId: '1', pushVisibility: true, fetch: unreadable.fetch }), {
+      data: { _status: 'draft' },
+      originalDoc: { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } },
+      req: logging,
+    }).catch((e: unknown) => e)
+    expect(hide).toMatchObject({ status: 502, message: 'Visibility not changed: Printify could not be reached, or its answer could not be read.' })
+    expect(logged.map((args) => args[1])).toEqual(['Printify: price push failed', 'Printify: visibility push failed'])
+    expect(logged.every((args) => (args[0] as { err: unknown }).err instanceof SyntaxError)).toBe(true)
+  })
+
   it('refuses a visibility change when Printify errors', async () => {
     const down = recorder((c) => (c.method === 'GET' ? json(product()) : new Response('nope', { status: 400 })))
-    const hook = pushVisibilityHook(resolved({ apiToken: TOKEN, shopId: '1', pushVisibility: true, fetch: down.fetch }))
     await expect(
-      hook({ data: { _status: 'draft' }, originalDoc: { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } }, operation: 'update', req, context: {} } as never),
+      saveProduct(resolved({ apiToken: TOKEN, shopId: '1', pushVisibility: true, fetch: down.fetch }), { data: { _status: 'draft' }, originalDoc: { id: 'p1', _status: 'published', printify: { productId: 'pf-1' } }, req }),
     ).rejects.toMatchObject({ status: 502 })
   })
 })

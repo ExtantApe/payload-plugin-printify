@@ -1,4 +1,4 @@
-import type { CollectionBeforeChangeHook, PayloadRequest, RequestContext } from 'payload'
+import { APIError, type CollectionBeforeChangeHook, type PayloadRequest, type RequestContext } from 'payload'
 
 /**
  * Marks the plugin's own writes to the Printify fields (an order's fulfillment, a product's or
@@ -80,6 +80,10 @@ const pick = (from: Fields | null | undefined, names: readonly string[], arrays:
     ...arrays.map((n) => [n, Array.isArray(from?.[n]) ? (from![n] as unknown[]).map((row) => ({ ...(row as Fields) })) : []]),
   ])
 
+/** Whether `incoming` carries a value for a locked subfield that differs from what is stored. Subfields it leaves out don't count. */
+const changes = (incoming: Fields | undefined, stored: Fields, names: readonly string[], arrays: readonly string[] = []): boolean =>
+  incoming != null && typeof incoming === 'object' && [...names, ...arrays].some((n) => n in incoming && !holds(incoming[n], stored[n]))
+
 /**
  * collection beforeChange: the group `field` keeps what is stored (on update, version restores
  * included) or starts empty (on create, duplicates included), except for the plugin's own write,
@@ -96,6 +100,8 @@ export const lockGroup = (opts: {
   onCreate?: (duplicatedFrom: Fields | undefined) => Fields
   /** Runs first on every update; throw to refuse the update. */
   onUpdate?: (req: PayloadRequest) => void | Promise<void>
+  /** On an update that isn't the plugin's own, refuse a write that carries a different value for a locked subfield, instead of keeping the stored one. */
+  refuse?: boolean
 }): CollectionBeforeChangeHook =>
   async ({ data, originalDoc, operation, context, req }) => {
     if (operation === 'update') await opts.onUpdate?.(req)
@@ -103,6 +109,8 @@ export const lockGroup = (opts: {
     const update = operation === 'update'
     const granted = ownValues(context, opts.collection, update ? originalDoc?.id : undefined, incoming)
     const stored = update ? pick(originalDoc?.[opts.field] as Fields | undefined, opts.names, opts.arrays) : pick(undefined, opts.names, opts.arrays)
+    if (update && !granted && opts.refuse && changes(incoming, stored, opts.names, opts.arrays))
+      throw new APIError(`${opts.field} is written only by the Printify plugin, so nothing was saved. Leave it out of the write.`, 409, null, true)
     const base = granted ?? (update ? {} : (opts.onCreate?.(originalDoc?.[opts.field] as Fields | undefined) ?? {}))
     data[opts.field] = { ...incoming, ...stored, ...base }
     return data

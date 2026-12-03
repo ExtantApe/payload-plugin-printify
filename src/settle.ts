@@ -3,6 +3,7 @@ import { commitTransaction, initTransaction, killTransaction, type CollectionSlu
 import { clientOf, PrintifyError, type PrintifyOrder } from './client'
 import { maySend, NO_TRANSACTION_SETTLE } from './guard'
 import { noteSettled } from './ledger'
+import { mayManage } from './manage'
 import { externalRef, fulfillmentFromPrintify, SENDING, SENDING_STALE_MS, sendPaidOrder, UNKNOWN_OUTCOME } from './orders'
 import { ownReq } from './request'
 import type { ResolvedPrintifyOptions } from './types'
@@ -151,13 +152,8 @@ async function settle(
   const id = typeof args.order === 'object' && args.order ? args.order.id : args.order
   const printifyId = typeof args.printifyId === 'string' ? args.printifyId.trim() : ''
 
-  let allowed: unknown = false
-  try {
-    allowed = opts.access?.manage ? await opts.access.manage({ req, id, data: { outcome, printifyId } } as never) : false
-  } catch {
-    allowed = false
-  }
-  if (allowed !== true) throw new PrintifySettleError('You can’t settle Printify orders.', 403)
+  const allowed = await mayManage(opts, { req, action: 'settle', id, data: { outcome, printifyId } })
+  if (!allowed) throw new PrintifySettleError('You can’t settle Printify orders.', 403)
 
   if (outcome !== 'sent' && outcome !== 'resend') throw new PrintifySettleError('Outcome must be "sent" or "resend".', 400)
   if (id == null || id === '') throw new PrintifySettleError('Say which order to settle.', 400)

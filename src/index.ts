@@ -1,5 +1,6 @@
 import { APIError, type CollectionConfig, type Payload, type Plugin } from 'payload'
 
+import { refuseBulkPush } from './bulk'
 import { clientOf, PrintifyClient } from './client'
 import {
   COPIED,
@@ -11,15 +12,15 @@ import {
   VARIANT_LINK,
   variantPrintifyField,
 } from './fields'
-import { canGuard, inTransaction, NO_TRANSACTION_UPDATE } from './guard'
+import { canGuard, forgetBulkUpdate, inTransaction, NO_TRANSACTION_UPDATE, noteBulkUpdate } from './guard'
 import { DEFAULT_LEDGER, ledgerCollection } from './ledger'
 import { submitOrderHook } from './orders'
 import { lockGroup } from './own'
-import { productFromPriceHook, pushVariantPriceHook } from './prices'
+import { productFromPriceHook, pushSavedPriceHook, pushVariantPriceHook } from './prices'
 import { settleEndpoint } from './settle'
 import { storeScope, syncPrintifyProduct, unpublishPrintifyProduct } from './sync'
 import type { PrintifyPluginOptions, ResolvedPrintifyOptions } from './types'
-import { pushVisibilityHook } from './visibility'
+import { pushSavedVisibilityHook, pushVisibilityHook } from './visibility'
 import { webhookEndpoint } from './webhook'
 
 export type { PrintifyPluginOptions, ResolvedPrintifyOptions } from './types'
@@ -51,6 +52,7 @@ const resolve = (o: PrintifyPluginOptions): ResolvedPrintifyOptions => ({
   pushPrices: o.pushPrices ?? false,
   pushVisibility: o.pushVisibility ?? false,
   allowUnguardedSends: o.allowUnguardedSends === true,
+  refuseLockedWrites: o.refuseLockedWrites === true,
   currency: o.currency ?? 'USD',
   shippingMethod: o.shippingMethod ?? 1,
   webhookPath: o.webhookPath ?? '/printify/webhook',
@@ -76,19 +78,21 @@ export const printifyPlugin =
   (config) => {
     const opts = resolve(options)
     const { products, variants, orders } = opts.collections
+    const refuse = opts.refuseLockedWrites === true
     // The lock hooks run after the host's own beforeChange hooks, so what is saved is what they decide.
-    const lockProduct = lockGroup({ collection: products, field: 'printify', names: PRODUCT_LINK })
-    const lockVariant = lockGroup({ collection: variants, field: 'printify', names: VARIANT_LINK })
+    const lockProduct = lockGroup({ collection: products, field: 'printify', names: PRODUCT_LINK, refuse })
+    const lockVariant = lockGroup({ collection: variants, field: 'printify', names: VARIANT_LINK, refuse })
     const lockOrder = lockGroup({
       collection: orders,
       field: 'fulfillment',
       names: FULFILLMENT_FIELDS,
+      refuse,
       arrays: ['shipments'],
       onCreate: (from) => (from?.status === COPIED ? { status: COPIED } : {}),
       // Where the plugin sends inside transactions, an order update outside one (Local API with
       // disableTransaction) is refused: it could write an older copy of the order over a send.
       onUpdate: async (req) => {
-        if (opts.enabled && !opts.allowUnguardedSends && canGuard(req.payload) && !(await inTransaction(req)))
+        if (opts.enabled && opts.allowUnguardedSends !== true && canGuard(req.payload) && !(await inTransaction(req)))
           throw new APIError(NO_TRANSACTION_UPDATE, 409, null, true)
       },
     })
@@ -97,7 +101,15 @@ export const printifyPlugin =
         return {
           ...c,
           fields: [...productContentFields(c), ...c.fields, productPrintifyField],
-          hooks: { ...c.hooks, beforeChange: [...(c.hooks?.beforeChange ?? []), lockProduct, pushVisibilityHook(opts)] },
+          hooks: {
+            ...c.hooks,
+            // The refusal first, so a refused bulk update leaves nothing noted.
+            beforeOperation: [...(c.hooks?.beforeOperation ?? []), refuseBulkPush(opts, 'visibility'), noteBulkUpdate],
+            afterOperation: [...(c.hooks?.afterOperation ?? []), forgetBulkUpdate],
+            beforeChange: [...(c.hooks?.beforeChange ?? []), lockProduct, pushVisibilityHook(opts)],
+            // Last, so the push goes out only after every hook before it has passed.
+            afterChange: [...(c.hooks?.afterChange ?? []), pushSavedVisibilityHook(opts)],
+          },
         }
       if (c.slug === opts.collections.variants)
         return {
@@ -105,8 +117,11 @@ export const printifyPlugin =
           fields: [...c.fields, variantPrintifyField],
           hooks: {
             ...c.hooks,
+            beforeOperation: [...(c.hooks?.beforeOperation ?? []), refuseBulkPush(opts, 'price'), noteBulkUpdate],
+            afterOperation: [...(c.hooks?.afterOperation ?? []), forgetBulkUpdate],
             beforeChange: [...(c.hooks?.beforeChange ?? []), lockVariant, pushVariantPriceHook(opts)],
-            afterChange: [...(c.hooks?.afterChange ?? []), productFromPriceHook(opts)],
+            // The push last, so it goes out only after every hook before it has passed.
+            afterChange: [...(c.hooks?.afterChange ?? []), productFromPriceHook(opts), pushSavedPriceHook(opts)],
           },
         }
       if (c.slug === opts.collections.orders)
@@ -128,7 +143,7 @@ export const printifyPlugin =
       custom: { ...config.custom, printify: opts },
       onInit: async (payload) => {
         await config.onInit?.(payload)
-        if (opts.enabled && !opts.allowUnguardedSends && !canGuard(payload))
+        if (opts.enabled && opts.allowUnguardedSends !== true && !canGuard(payload))
           payload.logger.error(
             'Printify: paid orders will NOT be sent and settling is refused. Sending needs MongoDB with transactions (a replica set, with transactionOptions left on). See the plugin README, Database transactions.',
           )

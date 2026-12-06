@@ -44,6 +44,25 @@ export const PRINTIFY_TOPICS = [
   'order:shipment:delivered',
 ] as const
 
+/** The kind of a value, for an error message. Never the value itself: an option may hold a secret. */
+const kindOf = (v: unknown) => (v === null ? 'null' : Array.isArray(v) ? 'an array' : typeof v === 'object' ? 'an object' : `a ${typeof v}`)
+
+/**
+ * Refuse to start on an option whose wrong kind of value would be read as something else:
+ * `refuseLockedWrites: 'yes'` would be read as off, and an `access.manage` that is not a function
+ * would refuse every settle, price push and visibility push with a 403 while looking configured.
+ */
+function check(o: PrintifyPluginOptions): void {
+  const bad = (option: string, want: string, got: unknown) => new Error(`Printify plugin: the ${option} option must be ${want}, and it is ${kindOf(got)}. Fix it in the plugin options.`)
+  const raw = o as Record<string, unknown>
+  if (raw.refuseLockedWrites !== undefined && typeof raw.refuseLockedWrites !== 'boolean') throw bad('refuseLockedWrites', 'true or false', raw.refuseLockedWrites)
+  const access = raw.access
+  if (access === undefined) return
+  if (access === null || typeof access !== 'object' || Array.isArray(access)) throw bad('access', 'an object', access)
+  const manage = (access as Record<string, unknown>).manage
+  if (manage !== undefined && typeof manage !== 'function') throw bad('access.manage', 'a function', manage)
+}
+
 const resolve = (o: PrintifyPluginOptions): ResolvedPrintifyOptions => ({
   ...o,
   enabled: o.enabled ?? Boolean(o.apiToken && o.shopId),
@@ -73,9 +92,9 @@ const resolve = (o: PrintifyPluginOptions): ResolvedPrintifyOptions => ({
  * sent to Printify; Printify's order and shipment events update the orders.
  * Add it after `ecommercePlugin`.
  */
-export const printifyPlugin =
-  (options: PrintifyPluginOptions): Plugin =>
-  (config) => {
+export const printifyPlugin = (options: PrintifyPluginOptions): Plugin => {
+  check(options)
+  return (config) => {
     const opts = resolve(options)
     const { products, variants, orders } = opts.collections
     const refuse = opts.refuseLockedWrites === true
@@ -150,6 +169,7 @@ export const printifyPlugin =
       },
     }
   }
+}
 
 const optionsOf = (payload: Payload) => {
   const opts = payload.config.custom?.printify as ResolvedPrintifyOptions | undefined

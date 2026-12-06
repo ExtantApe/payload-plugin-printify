@@ -203,10 +203,10 @@ describe('settling: who may', () => {
     }
   })
 
-  it('refuses a site that throws or resolves to nothing before manage is asked, even for a host that allows a missing site', async () => {
-    for (const resolve of [async () => { throw new Error('db down') }, async () => null, async () => undefined]) {
+  it('refuses a site that throws or resolves to nothing (null, undefined or an empty string) before manage is asked, even for a host that allows a missing site', async () => {
+    for (const resolve of [async () => { throw new Error('db down') }, async () => null, async () => undefined, async () => '']) {
       let asked = 0
-      const manage = ({ site }: { site: unknown }) => (asked++, site == null || site === 'site-1')
+      const manage = ({ site }: { site: unknown }) => (asked++, site == null || site === '' || site === 'site-1')
       const s = store({ access: { manage: manage as never }, tenant: { resolve: resolve as never } }, [unknownOrder({ tenant: 'site-1' })], { printify: [inPrintify()] })
       const error = await refusal(settleUnknownOrder(s.payload, { order: 'ord-1', outcome: 'sent', printifyId: 'pf-order-7', req: s.req('staff') }))
       expect(error!.status).toBe(403)

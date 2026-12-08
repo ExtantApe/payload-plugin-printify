@@ -1,0 +1,37 @@
+# Dependabot, security updates only (owner, 2026-12-06: "Yes, security only (Recommended)").
+# open-pull-requests-limit: 0 turns off routine version bumps. Security updates have their own limit and still use the
+# settings below (labels, grouping, ignore). They also need Dependabot alerts and security updates turned on in the
+# repo's settings; this file alone opens nothing. Nothing merges on its own: merge only when tests and the leak check
+# are green. For a pnpm workspace the npm entry covers pnpm-lock.yaml.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels:
+      - lead:tools
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - '*'
+    # Deliberate pins: Payload stays on its major until the owner moves it.
+    ignore:
+      - dependency-name: payload
+        update-types: ['version-update:semver-major']
+      - dependency-name: '@payloadcms/*'
+        update-types: ['version-update:semver-major']
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    labels:
+      - lead:tools
+    groups:
+      security:
+        applies-to: security-updates
+        patterns:
+          - '*'

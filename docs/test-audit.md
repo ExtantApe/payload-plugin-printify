@@ -2,6 +2,25 @@
 
 Newest first.
 
+## 2026-12-08: bulk siblings stay apart
+
+Suite: 277 tests in 7 files (3 new, all in `real-db.test.ts`). Payload runs a bulk update's records in parallel on one request, so anything the plugin left on that request for one record would reach the others. The code already gives each nested write of a result its own child request (`childReq` in `record()`), and its push and bulk marks are kept per request and record outside `req.context`. These tests prove it with one order held open by a host hook while the other runs to the end. Each runs inside a local copy of the Whitehat context leak check (`test/context-leak.ts`), which compares the caller's `req.context` before and after.
+
+| Promise | Tests |
+| --- | --- |
+| Each order in a staff bulk edit runs its own submit and gets its own recorded result, with its own Printify id and ledger record, while another order of the same edit is held before its submit | `real-db.test.ts` "sends and records the other order while one is held before its submit, then the held one, each once with its own Printify id" |
+| The same while the held order is inside the plugin's own write of its result, with the plugin's mark for that write live | `real-db.test.ts` "still submits and records the other order while one is held inside the plugin’s own write of its result" |
+| A Printify result in the bulk data reaches neither order | Both tests above (`pf-forged` in the data, absent from both orders) |
+| Nothing leaks through `req.context` | Both tests above (the leak check passes) |
+| An account that may not update orders is refused, and nothing is written or sent | `real-db.test.ts` "refuses the same bulk edit from an account that may not update orders, writing and sending nothing" (a customer and an editor, 403, both orders and the ledger unchanged, no Printify call) |
+
+Both hold tests fail when `record()` writes on the caller's request instead of a child one (checked by hand, then put back).
+
+### Gaps skipped
+
+- Bulk price and visibility edits: they are refused as a whole before any record runs (see 2026-12-03), so there is no sibling to hold.
+- The admin's Edit many in a browser, and GraphQL, as before.
+
 ## 2026-12-03: bulk price and visibility edits are refused
 
 Suite: 253 tests in 7 files. Fifteen are new since the entry below: seven on the real database, seven on the fake Payload in the new `test/bulk.test.ts`, one in `plugin.test.ts` in place of the four warning tests, which went with the warning. Each real-database refusal test uses two records and checks the answer's status, its exact message, that both records are stored exactly as before (the whole record, compared with a copy read first), and that the fake Printify received no request of any kind.

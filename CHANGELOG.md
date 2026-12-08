@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Tests
+
+- A staff bulk edit that pays two orders, with one order held open partway through, now has tests on a real database. The other order still runs its own submit and gets its own recorded result while the first is held, whether the first is held before its submit or inside the plugin's own write of its result. A Printify result sent in the bulk data reaches neither order, the caller's `req.context` ends as it started, and accounts that may not update orders are refused with nothing written or sent. No code changed. Tested on the in-memory MongoDB replica set with the fake Printify; not tested through the admin's Edit many in a browser, or against Printify itself.
+
 ## 0.4.1 (2026-12-03)
 
 **Security release: yes. Host action: required.** 0.4.1 carries the same changes as 0.4.0, so the action is the same: set `access.manage` before upgrading (see 0.4.0 below). Version 0.4.0 was tagged but never reached npm, so upgrade from 0.3.0 straight to 0.4.1.

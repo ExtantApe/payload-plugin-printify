@@ -11,6 +11,7 @@ import { buildConfig, createLocalReq, getPayload, handleEndpoints, initTransacti
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { asPlugin } from '../src/own'
+import { runContextLeakCheck } from './context-leak'
 import { printifyPlugin, PrintifySettleError, settleUnknownOrder, syncPrintifyProduct, type PrintifyProduct, type ResolvedPrintifyOptions } from '../src'
 
 // A real Payload with Payload's own ecommerce plugin (and, for tenancy, its multi-tenant plugin) on
@@ -158,7 +159,14 @@ async function boot(
   })
   const orders = (args: { defaultCollection: CollectionConfig }): CollectionConfig => {
     const pending = withPending(args)
-    const c = { ...pending, hooks: { ...pending.hooks, beforeChange: [...(pending.hooks?.beforeChange ?? []), slowHostBefore] } }
+    const c = {
+      ...pending,
+      hooks: {
+        ...pending.hooks,
+        beforeChange: [...(pending.hooks?.beforeChange ?? []), slowHostBefore, holdOrderBefore],
+        afterChange: [...(pending.hooks?.afterChange ?? []), watchRecorded],
+      },
+    }
     if (!catalog) return c
     return {
       ...c,
@@ -259,6 +267,63 @@ const slowHostBefore = async ({ data }: { data: Doc }) => {
     await slowHost.release
   }
   return data
+}
+
+/**
+ * A host beforeChange hook on orders that holds one save of an order open until the test lets it go, as a slow host
+ * hook would. `holds` maps an order id to where to hold it: in the host's own save (`'save'`, before the plugin's
+ * submit hook has run for it) or in the plugin's write of its result (`'record'`, while the plugin's mark for that
+ * write is live). Each hold fires once.
+ */
+type Hold = { at: 'save' | 'record'; arrived: () => void; release: Promise<void> }
+const holds = new Map<string, Hold>()
+/** Releases every hold, fired or not, so a failing test never leaves a save waiting. */
+const letGoAll = new Set<() => void>()
+const holdOrderBefore = async ({ data, originalDoc, context }: { data: Doc; originalDoc?: Doc; context: Doc }) => {
+  const id = originalDoc?.id == null ? null : String(originalDoc.id)
+  const hold = id ? holds.get(id) : undefined
+  if (hold && (hold.at === 'record') === Boolean(context.printify)) {
+    holds.delete(id!)
+    hold.arrived()
+    await hold.release
+  }
+  return data
+}
+/** Holds the next save of order `id` at `at`. `reached` settles once it is held; `letGo` releases it. */
+function holdOrder(id: unknown, at: Hold['at']) {
+  let letGo!: () => void
+  const release = new Promise<void>((r) => (letGo = r))
+  let arrived!: () => void
+  const reached = new Promise<void>((r) => (arrived = r))
+  holds.set(String(id), { at, arrived, release })
+  letGoAll.add(letGo)
+  return { reached, letGo }
+}
+
+/** A host afterChange hook on orders that reports each write the plugin makes of an order's result. */
+const recorded = { on: null as null | ((id: string, fulfillment: Doc) => void) }
+const watchRecorded = async ({ doc, context }: { doc: Doc; context: Doc }) => {
+  if (context.printify) recorded.on?.(String(doc.id), doc.fulfillment)
+  return doc
+}
+/** Settles with order `id`'s recorded result once the plugin writes it. */
+const recordOf = (id: unknown) =>
+  new Promise<Doc>((resolve) => {
+    const before = recorded.on
+    recorded.on = (got, fulfillment) => {
+      before?.(got, fulfillment)
+      if (got === String(id)) resolve(fulfillment)
+    }
+  })
+
+/** `p`, or a clear failure after `ms` instead of a test that hangs. */
+async function within<T>(p: Promise<T>, what: string, ms = 15_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([p, new Promise<never>((_, no) => (timer = setTimeout(() => no(new Error(`timed out waiting for ${what}`)), ms)))])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /** Through Payload's own REST routing, as the admin's browser or Printify would send it. */
@@ -556,6 +621,125 @@ describe('one request for several writes', () => {
     expect(creates(one.printify).length).toBe(before + 2)
     expect((await get(one, a.id)).fulfillment.externalId).toBeTruthy()
     expect((await get(one, b.id)).fulfillment.externalId).toBeTruthy()
+  })
+})
+
+describe('a staff bulk edit with one order held open, on a real database', () => {
+  // Payload runs a bulk update's orders in parallel on one request. Each test holds one order partway through, lets
+  // the other run to the end meanwhile, then lets the held one go. Every order must still get its own submit and its
+  // own recorded result, nothing the plugin marks for one order may reach the other, and the caller's req.context
+  // must end as it started (the context leak check). The bulk data also carries a made-up Printify result, which the
+  // plugin's lock must keep out of both orders.
+  const forged = { status: 'submitted', externalId: 'pf-forged' }
+  const ledger = (id: unknown) => one.payload.db.findOne({ collection: 'printify-sends' as never, where: { id: { equals: String(id) } } }) as Promise<Doc | null>
+  const sentFor = (from: number) => creates(one.printify).slice(from).map((c) => String(c.body!.external_id))
+
+  /** Pays `a` and `b` in one bulk update as the admin, on a request made by the leak check, while `during` runs. */
+  async function bulkPay(a: Doc, b: Doc, during: () => Promise<void>) {
+    let result: { docs: Doc[]; errors: unknown[] } | undefined
+    let failed: unknown
+    const findings = await runContextLeakCheck({
+      payload: one.payload,
+      user: { ...one.users.admin, collection: 'users' },
+      operation: async (req) => {
+        const run = one.payload.update({
+          collection: 'orders',
+          where: { id: { in: [a.id, b.id] } },
+          data: { status: 'processing', fulfillment: forged } as never,
+          overrideAccess: false,
+          req,
+        }) as unknown as Promise<{ docs: Doc[]; errors: unknown[] }>
+        try {
+          await during()
+        } catch (error) {
+          failed = error
+        } finally {
+          holds.clear()
+          for (const go of letGoAll) go()
+          letGoAll.clear()
+        }
+        result = await run
+      },
+    })
+    recorded.on = null
+    if (failed) throw failed
+    return { findings, result: result! }
+  }
+
+  it('sends and records the other order while one is held before its submit, then the held one, each once with its own Printify id', async () => {
+    const [a, b] = [await order(one, item), await order(one, item)]
+    const before = creates(one.printify).length
+    const gate = holdOrder(a.id, 'save')
+    const bRecord = recordOf(b.id)
+    const aRecord = recordOf(a.id)
+    const { findings, result } = await bulkPay(a, b, async () => {
+      await within(gate.reached, 'order A to be held')
+      // While A is held: B was sent and its result recorded, and nothing was sent for A.
+      const recordedB = await within(bRecord, 'order B to be recorded')
+      expect(recordedB.externalId).toMatch(/^pf-order-/)
+      expect(sentFor(before)).toEqual([String(b.id)])
+      gate.letGo()
+      await within(aRecord, 'order A to be recorded')
+    })
+    expect(findings).toEqual([{ status: 'pass', how: 'req.context was the same before and after the operation.' }])
+    expect(result.errors).toEqual([])
+    expect(sentFor(before)).toEqual([String(b.id), String(a.id)])
+    const [docA, docB] = [await get(one, a.id), await get(one, b.id)]
+    for (const doc of [docA, docB]) {
+      expect(doc.status).toBe('processing')
+      expect(doc.fulfillment).toMatchObject({ provider: 'printify', status: 'on-hold', error: null })
+      expect(doc.fulfillment.externalId).not.toBe(forged.externalId)
+      expect(await ledger(doc.id)).toMatchObject({ status: 'sent', externalId: doc.fulfillment.externalId })
+    }
+    expect(docA.fulfillment.externalId).not.toBe(docB.fulfillment.externalId)
+  })
+
+  it('still submits and records the other order while one is held inside the plugin’s own write of its result', async () => {
+    const [a, b] = [await order(one, item), await order(one, item)]
+    const before = creates(one.printify).length
+    // B waits before its submit hook; A goes on until the plugin is writing A's result, and is held there.
+    const holdB = holdOrder(b.id, 'save')
+    const holdA = holdOrder(a.id, 'record')
+    const bRecord = recordOf(b.id)
+    const aRecord = recordOf(a.id)
+    const { findings, result } = await bulkPay(a, b, async () => {
+      await within(holdB.reached, 'order B to be held')
+      await within(holdA.reached, 'order A’s result write to be held')
+      expect(sentFor(before)).toEqual([String(a.id)])
+      // With the plugin's write for A open, B now runs its submit hook and has its own result recorded.
+      holdB.letGo()
+      const recordedB = await within(bRecord, 'order B to be recorded')
+      expect(recordedB.externalId).toMatch(/^pf-order-/)
+      expect(sentFor(before)).toEqual([String(a.id), String(b.id)])
+      holdA.letGo()
+      await within(aRecord, 'order A to be recorded')
+    })
+    expect(findings).toEqual([{ status: 'pass', how: 'req.context was the same before and after the operation.' }])
+    expect(result.errors).toEqual([])
+    const [docA, docB] = [await get(one, a.id), await get(one, b.id)]
+    for (const doc of [docA, docB]) {
+      expect(doc.fulfillment).toMatchObject({ provider: 'printify', status: 'on-hold', error: null })
+      expect(doc.fulfillment.externalId).not.toBe(forged.externalId)
+      expect(await ledger(doc.id)).toMatchObject({ status: 'sent', externalId: doc.fulfillment.externalId })
+    }
+    expect(docA.fulfillment.externalId).not.toBe(docB.fulfillment.externalId)
+  })
+
+  it('refuses the same bulk edit from an account that may not update orders, writing and sending nothing', async () => {
+    const [a, b] = [await order(one, item), await order(one, item)]
+    const stored = [await get(one, a.id), await get(one, b.id)]
+    const before = one.printify.calls.length
+    for (const who of ['customer', 'editor'] as const) {
+      const req = await createLocalReq({ user: { ...one.users[who], collection: 'users' } as never }, one.payload)
+      await expect(
+        one.payload.update({ collection: 'orders', where: { id: { in: [a.id, b.id] } }, data: { status: 'processing', fulfillment: forged } as never, overrideAccess: false, req }),
+      ).rejects.toMatchObject({ status: 403 })
+      expect(req.context).toEqual({})
+    }
+    expect(one.printify.calls.slice(before)).toEqual([])
+    expect([await get(one, a.id), await get(one, b.id)]).toEqual(stored)
+    expect(await ledger(a.id)).toBeNull()
+    expect(await ledger(b.id)).toBeNull()
   })
 })
 

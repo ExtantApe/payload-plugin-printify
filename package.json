@@ -46,12 +46,12 @@
     "payload": "^3.80.0"
   },
   "devDependencies": {
-    "@payloadcms/db-mongodb": "3.92.1",
-    "@payloadcms/plugin-ecommerce": "3.92.1",
-    "@payloadcms/plugin-multi-tenant": "3.92.1",
+    "@payloadcms/db-mongodb": "3.95.0",
+    "@payloadcms/plugin-ecommerce": "3.95.0",
+    "@payloadcms/plugin-multi-tenant": "3.95.0",
     "@types/node": "^24.0.0",
     "mongodb-memory-server": "11.3.0",
-    "payload": "3.92.1",
+    "payload": "3.95.0",
     "tsup": "^9.0.0",
     "typescript": "^5.9.0",
     "vitest": "^5.1.0"

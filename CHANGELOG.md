@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Minimum Payload is now 3.80.** The peer range moves from `^3.60.0` to `^3.80.0`, the same as most of the other plugins in the suite. Why: Payload's `isolateObjectProperty` in 3.60 to 3.70 reads through a proxy, so on a REST request (a real `Request`) on Node 24 and up, reading `headers`, `url` or `method` throws `Illegal invocation`. The plugin gives its send, settle and bulk steps such a request. Payload 3.71 fixed it. Host action: upgrade Payload to 3.80 or later before this version. Tested: the suite (277 tests) on Payload 3.92.1. Not tested: Payload 3.71 to 3.79, and a REST call on 3.60 to 3.70 through this plugin; the failure was shown on the helper itself with a real `Request` on Node 26.
+
 ### Tests
 
 - A staff bulk edit that pays two orders, with one order held open partway through, now has tests on a real database. The other order still runs its own submit and gets its own recorded result while the first is held, whether the first is held before its submit or inside the plugin's own write of its result. A Printify result sent in the bulk data reaches neither order, the caller's `req.context` ends as it started, and accounts that may not update orders are refused with nothing written or sent. No code changed. Tested on the in-memory MongoDB replica set with the fake Printify; not tested through the admin's Edit many in a browser, or against Printify itself.

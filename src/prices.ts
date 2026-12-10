@@ -161,6 +161,7 @@ export const productFromPriceHook =
     })
     const prices = (docs as unknown as Record<string, unknown>[]).map((v) => v[field]).filter((p): p is number => typeof p === 'number')
     if (prices.length)
+      // whitehat-allow context-on-shared-req: passes no context on purpose (see the note at the top of this file), so nothing is merged into the caller's context and the editor's own save is not marked as a sync.
       await req.payload.update({
         collection: opts.collections.products as CollectionSlug,
         id: product,

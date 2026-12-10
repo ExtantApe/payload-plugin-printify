@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Minimum Payload is now 3.80.** The peer range moves from `^3.60.0` to `^3.80.0`, the same as the other plugins in the suite. Why: Payload's `isolateObjectProperty` in 3.60 to 3.70 reads through a proxy, so on a REST request (a real `Request`) on Node 24 and up, reading `headers`, `url` or `method` throws `Illegal invocation`. The plugin gives its send, settle and bulk steps such a request. Payload 3.71 fixed it. Host action: upgrade Payload to 3.80 or later before this version. Tested: the suite (783 tests) on Payload 3.92.1. Not tested: Payload 3.71 to 3.79, and a REST call on 3.60 to 3.70 through this plugin; the failure was shown on the helper itself with a real `Request` on Node 26.
+- **Minimum Payload is now 3.80.** The peer range moves from `^3.60.0` to `^3.80.0`, the same as most of the other plugins in the suite. Why: Payload's `isolateObjectProperty` in 3.60 to 3.70 reads through a proxy, so on a REST request (a real `Request`) on Node 24 and up, reading `headers`, `url` or `method` throws `Illegal invocation`. The plugin gives its send, settle and bulk steps such a request. Payload 3.71 fixed it. Host action: upgrade Payload to 3.80 or later before this version. Tested: the suite (277 tests) on Payload 3.92.1. Not tested: Payload 3.71 to 3.79, and a REST call on 3.60 to 3.70 through this plugin; the failure was shown on the helper itself with a real `Request` on Node 26.
 
 ### Tests
 

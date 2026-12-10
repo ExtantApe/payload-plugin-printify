@@ -43,7 +43,7 @@ Connects a [Printify](https://printify.com) shop to a store built with Payload's
 - **Printify → orders.** Order and shipment webhooks update `fulfillment` on the order
   (status, carrier, tracking number and URL). In a multi-tenant setup, only the owning store's orders.
 
-Self-contained: it depends only on `payload` and Node's `crypto`.
+Self-contained: it depends only on `payload` and Node's `crypto`. It needs Payload `^3.80.0` (peer dependency): Payload 3.60 to 3.70 break a proxied request on Node 24 and up, reading `headers` throws `Illegal invocation`, and the plugin passes such requests on.
 
 ## On its own, and with others
 

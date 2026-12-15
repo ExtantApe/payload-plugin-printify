@@ -486,3 +486,15 @@ itself or on Postgres or SQLite.
 - Shipping cost for a cart: `new PrintifyClient(token).shippingCost(shopId, { line_items, address_to })`.
 - API limits: 600 requests/minute. The client retries 429 with backoff, and server errors only
   for reads. Creating an order is never retried.
+
+## License
+
+MIT. Copyright (c) 2026 EXTANT APE. See [LICENSE](LICENSE).
+
+### What this means for you
+
+A plain summary, not the license itself. The LICENSE file is what counts.
+
+- **Anyone, businesses included:** use it, change it, share it or sell it, in open or closed projects, free.
+- **The one rule:** keep the copyright notice and the LICENSE text with any copy you share.
+- **No warranty:** it comes as is.

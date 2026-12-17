@@ -1,0 +1,5 @@
+{
+  "products": [
+    { "name": "package", "version": { "kind": "json", "file": "package.json" }, "tagFormat": "v{version}" }
+  ]
+}

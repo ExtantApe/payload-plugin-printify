@@ -81,7 +81,18 @@ jobs:
     environment: npm-publish
     permissions:
       id-token: write
+      statuses: read
     steps:
+      # Nothing publishes until two independent reviews have passed this exact commit (standards release/review.md).
+      - name: Require two release reviews
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for c in release-review-1 release-review-2; do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses?per_page=100" \
+              --jq "[.[] | select(.context == \"$c\" and .creator.id == 11632652)][0].state")
+            [ "$state" = success ] || { echo "::error::$GITHUB_SHA has no passing $c"; exit 1; }
+          done
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-packages
